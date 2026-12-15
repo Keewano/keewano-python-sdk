@@ -41,7 +41,7 @@ class SerializerErrorPathsTest(unittest.TestCase):
         # Legacy v1 acceptance was removed (matches the Android SDK): only the current version loads.
         buf = struct.pack("<i", 0x57554242)  # fourCC
         buf += struct.pack("<I", 1)  # version = 1 (legacy, no longer accepted)
-        buf += b"\x00" * 16  # userId
+        buf += b"\x00" * 16  # entityId
         buf += b"\x00" * 16  # dataSessionId
         buf += struct.pack("<i", 5)  # batchNum
         buf += struct.pack("<I", 100)  # batchStartTime

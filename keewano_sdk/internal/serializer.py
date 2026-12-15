@@ -9,7 +9,7 @@ so it can be diffable.
 
     int32    fourCC  = 0x57554242
     uint32   version = 2
-    byte[16] userId          (.NET Guid wire bytes)
+    byte[16] entityId        (.NET Guid wire bytes)
     byte[16] dataSessionId   (.NET Guid wire bytes)
     int32    batchNum
     uint32   batchStartTime
@@ -38,7 +38,7 @@ def save_to_file(batch: KBatch, filename: str) -> int:
         out = KBuffer()
         out.write_int32(_BATCH_FOURCC)
         out.write_uint32(CURRENT_BATCH_VERSION)
-        out.write_bytes(batch.user_id.to_bytes())
+        out.write_bytes(batch.entity_id.to_bytes())
         out.write_bytes(batch.data_session_id.to_bytes())
         out.write_int32(batch.batch_num)
         out.write_uint32(batch.batch_start_time)
@@ -70,7 +70,7 @@ def load_from_file(filename: str, dst: KBatch) -> int:
             return -1
 
         dst.batch_version = version
-        dst.user_id = guid.from_bytes(r.read_bytes(16))
+        dst.entity_id = guid.from_bytes(r.read_bytes(16))
         dst.data_session_id = guid.from_bytes(r.read_bytes(16))
         dst.batch_num = r.read_int32()
         dst.batch_start_time = r.read_uint32()

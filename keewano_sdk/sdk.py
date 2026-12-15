@@ -20,13 +20,16 @@ import sys
 import threading
 import time
 import traceback
+import uuid
+import warnings
 from datetime import datetime, timezone
 from typing import List, Optional, Sequence
 
 from . import __version__
 from .ad_type import AdType
-from .config import KeewanoConfig
+from .config import EntityId, KeewanoConfig
 from .item import Item
+from .project_type import ProjectType
 from .internal import guid, paths
 from .internal.consent import UserConsentState
 from .internal.dispatcher import MAX_ITEMS_PER_EVENT, KEventDispatcher
@@ -39,14 +42,20 @@ from .internal.environment import (
 )
 from .internal.events import KEvents
 from .internal.guid import KGuid
-from .internal.storage import KStorage, UserIdentifiers
+from .internal.storage import KStorage, EntityIdentifiers
 
 _log = logging.getLogger("keewano_sdk")
 
+# Serializes initialize/shutdown/reset_state, and the calls that change identity state.
 _init_lock = threading.Lock()
+#: Whether the ``set_user_id`` deprecation warning has been issued; it is issued at most once per process so a
+#: host that calls it on every login is not flooded.
+_has_warned_set_user_id = False
 _dispatcher: Optional[KEventDispatcher] = None
 _storage: Optional[KStorage] = None
-_user_identifiers: Optional[UserIdentifiers] = None
+_entity_identifiers: Optional[EntityIdentifiers] = None
+# Kept so reset_state can report the launch events again.
+_config: Optional[KeewanoConfig] = None
 # Exception-hook bookkeeping, so shutdown() can cleanly restore what was there before init(). We keep
 # both the previous hooks (to chain to and to restore) and references to the ones we installed (so we
 # only restore when ours is still the current hook, and don't clobber a hook a third party set after).
@@ -77,8 +86,44 @@ def initialize(config: KeewanoConfig) -> None:
             _dispatcher = None
 
 
+def _apply_initial_entity_id(store: KStorage, ids: EntityIdentifiers, config: KeewanoConfig) -> None:
+    """Stores the configured entity id before the dispatcher is built, so the first batch already carries it and
+    no entity-id-assigned event is written.
+
+    Only a generic project names its entity at initialization; on any other project type, or an unknown one, the
+    id is logged and ignored, and an invalid id is logged by the parser and ignored. The install id is never
+    touched. A failed save is logged and the id then stays in memory for this run only.
+    """
+    if config.entity_id is None:
+        return
+    try:
+        project_type = ProjectType(config.project_type)
+    except ValueError:
+        _log.error(
+            "initialize: project_type '%s' is not a known project type; entity_id is ignored.", config.project_type
+        )
+        return
+    if project_type != ProjectType.GENERIC:
+        _log.error(
+            "initialize: entity_id is only used on a generic project, not with project type %s; it is ignored.",
+            project_type.value,
+        )
+        return
+    entity = _entity_id(config.entity_id, "initialize", "ignored")
+    if entity is None or entity == ids.entity_id:
+        return
+    if ids.entity_id != guid.EMPTY:
+        _log.info(
+            "initialize: the stored entity id %s is replaced by the configured one; the install id is kept.",
+            ids.entity_id,
+        )
+    ids.entity_id = entity
+    if not store.save_identifiers(ids):
+        _log.warning("initialize: the entity id is kept for this run only; it is not persisted.")
+
+
 def _initialize_unsafe(config: KeewanoConfig) -> None:
-    global _dispatcher, _storage, _user_identifiers
+    global _dispatcher, _storage, _entity_identifiers, _config
 
     if not config.api_key or not config.api_key.strip():
         # Starting up with no key would collect, persist and upload events with an empty token
@@ -96,19 +141,23 @@ def _initialize_unsafe(config: KeewanoConfig) -> None:
         # permanently destroy this install's identity, so sit this launch out instead.
         _log.error("Could not load the install identifiers; the SDK will not start.")
         return
-    _user_identifiers = ids
+
+    _apply_initial_entity_id(store, ids, config)
+
+    work_dir = os.path.join(base_dir, "batches")
+    _entity_identifiers = ids
     _storage = store
+    _config = config
 
     consent = _resolve_consent(store, config)
 
-    work_dir = os.path.join(base_dir, "batches")
     d = KEventDispatcher(
         working_directory=work_dir,
         endpoint=config.endpoint,
         app_secret=config.api_key,
         initial_consent=consent,
         install_id=ids.install_id,
-        initial_user_id=ids.user_id,
+        initial_entity_id=ids.entity_id,
         data_session_id=guid.new_guid(),
         sdk_version=__version__,
         proxy_auth_bearer=config.proxy_auth_bearer,
@@ -144,16 +193,30 @@ def _resolve_consent(store: KStorage, config: KeewanoConfig) -> UserConsentState
     return resolved
 
 
+def _is_generic_project(config: KeewanoConfig) -> bool:
+    """Returns whether ``config`` names a generic project. An unknown project type is not generic."""
+    try:
+        return ProjectType(config.project_type) == ProjectType.GENERIC
+    except ValueError:
+        return False
+
+
 def _report_launch_events(d: KEventDispatcher, config: KeewanoConfig) -> None:
+    """Reports the launch burst, except on a generic project: a generic project's data follows the schema its app
+    defines, and events the app did not report would break it."""
+    if _is_generic_project(config):
+        return
     if config.app_version:
         d.add_event_str(KEvents.APP_LAUNCH, config.app_version)
     else:
         d.add_event_str(KEvents.APP_LAUNCH, "undefined")  # still mark the launch; version simply unknown
     d.add_event_str(KEvents.PLATFORM, platform_name())
-    d.add_event_str(KEvents.DEVICE_TYPE, device_type())
-    # The OS and language getters report "" when the host exposes nothing usable. Dropped rather than
-    # sent: an empty dimension value uploads cleanly and becomes an unattributable bucket in the
-    # breakdown it segments, which is worse than the event simply being absent.
+    # The device, OS and language getters report "" when the host exposes nothing usable. Dropped
+    # rather than sent: an empty dimension value uploads cleanly and becomes an unattributable bucket
+    # in the breakdown it segments, which is worse than the event simply being absent.
+    device = device_type()
+    if device:
+        d.add_event_str(KEvents.DEVICE_TYPE, device)
     os_name = os_description()
     if os_name:
         d.add_event_str(KEvents.OS, os_name)
@@ -268,7 +331,6 @@ def _uninstall_exception_hooks() -> None:
 
 def shutdown() -> None:
     """Flushes and stops the background sender. Called automatically at interpreter exit."""
-    global _dispatcher, _user_identifiers, _storage
     with _init_lock:
         d = _dispatcher
         if d is None:
@@ -279,13 +341,20 @@ def shutdown() -> None:
         # down at interpreter exit. Persist synchronously here so the last collected batch is never
         # lost. Cheap no-op when the send thread already flushed; serialized with it via _flush_lock.
         d.persist_now()
-        # Restore the process's exception hooks so a later init() starts from a clean slate (nulling
-        # _prev_excepthook alone would leave our hooks installed and make the next init stack on them).
-        _uninstall_exception_hooks()
-        _dispatcher = None
-        _user_identifiers = None
-        _storage = None
-        atexit.unregister(shutdown)
+        _forget_engine()
+
+
+def _forget_engine() -> None:
+    """Drops the facade's references so a later :func:`initialize` starts over. Caller holds ``_init_lock``."""
+    global _dispatcher, _entity_identifiers, _storage, _config
+    # Restore the process's exception hooks so a later init() starts from a clean slate (nulling
+    # _prev_excepthook alone would leave our hooks installed and make the next init stack on them).
+    _uninstall_exception_hooks()
+    _dispatcher = None
+    _entity_identifiers = None
+    _storage = None
+    _config = None
+    atexit.unregister(shutdown)
 
 
 def _with_dispatcher(fn) -> None:
@@ -535,6 +604,42 @@ def _ab_group(group: str, caller: str) -> bool:
     return True
 
 
+def _entity_id(value: EntityId, caller: str, consequence: str) -> Optional[KGuid]:
+    """Parses an entity id: a positive 64-bit ``int``, a GUID/UUID ``str`` or a :class:`uuid.UUID`. Returns None,
+    after logging an error that names ``caller`` and ends with ``consequence`` (what became of the call), for
+    anything else, including ``bool`` and the empty GUID. The mapping is the one ``set_user_id`` uses, so an
+    entity named from the client and from the server side is one entity."""
+    if isinstance(value, bool):
+        entity = None
+    elif isinstance(value, int):
+        if not 0 < value <= 0xFFFFFFFFFFFFFFFF:
+            _log.error("%s: entity_id %s is not a positive 64-bit integer; %s.", caller, value, consequence)
+            return None
+        entity = guid.from_uint64(value)
+    elif isinstance(value, uuid.UUID):
+        entity = guid.from_string(str(value))
+    elif isinstance(value, str):
+        try:
+            entity = guid.from_string(value.strip())
+        except ValueError:
+            _log.error("%s: entity_id '%s' is not a valid GUID string; %s.", caller, value, consequence)
+            return None
+    else:
+        entity = None
+    if entity is None:
+        _log.error(
+            "%s: entity_id must be an int, a GUID str or a uuid.UUID, got %s; %s.",
+            caller,
+            type(value).__name__,
+            consequence,
+        )
+        return None
+    if entity == guid.EMPTY:
+        _log.error("%s: entity_id must not be the empty GUID; %s.", caller, consequence)
+        return None
+    return entity
+
+
 # --------------------------------------------------------------------------------------------
 # Privacy & consent
 # --------------------------------------------------------------------------------------------
@@ -566,7 +671,7 @@ def report_user_registered_before_sdk_integration(original_registration_time: da
     """Reports the original registration date for users who existed before SDK integration, so
     veteran users are not counted as new. Only effective once per installation."""
 
-    def _do(d: KEventDispatcher) -> None:
+    def _do(_: KEventDispatcher) -> None:
         # Reject non-datetimes up front: attribute access on the value below would otherwise raise
         # (e.g. AttributeError on an int/str/None) straight out of this call and crash the host.
         if not isinstance(original_registration_time, datetime):
@@ -575,9 +680,6 @@ def report_user_registered_before_sdk_integration(original_registration_time: da
                 "got %s; call ignored.",
                 type(original_registration_time).__name__,
             )
-            return
-        store = _storage
-        if store is None or store.has_pre_sdk_registration_been_reported():
             return
         dt = original_registration_time
         if dt.tzinfo is None:
@@ -595,12 +697,19 @@ def report_user_registered_before_sdk_integration(original_registration_time: da
         if seconds >= int(time.time()):
             _log.warning("report_user_registered_before_sdk_integration: date must be in the past. Call ignored.")
             return
-        # Report first, persist synchronously, then latch. Latching first meant a process death in
-        # between lost the event permanently while the guard refused to ever send it again; this
-        # ordering can at worst repeat the event after an unlucky crash, which is harmless.
-        d.report_pre_sdk_registration_date(seconds)
-        d.persist_now()
-        store.mark_pre_sdk_registration_as_reported()
+        # Perform the event sending and file save under _init_lock so a reset_state() cannot split the two
+        # operations.
+        with _init_lock:
+            # Re-read: reset_state unpublishes the dispatcher while it runs, so a mid-reset report is dropped.
+            d, store = _dispatcher, _storage
+            if d is None or store is None or store.has_pre_sdk_registration_been_reported():
+                return
+            # Report first, persist synchronously, then latch. Latching first meant a process death in
+            # between lost the event permanently while the guard refused to ever send it again; this
+            # ordering can at worst repeat the event after an unlucky crash, which is harmless.
+            d.report_pre_sdk_registration_date(seconds)
+            d.persist_now()
+            store.mark_pre_sdk_registration_as_reported()
 
     _with_dispatcher(_do)
 
@@ -614,15 +723,36 @@ def get_install_id() -> Optional[str]:
     """The unique, anonymous installation ID, or None if the SDK is not initialized (or the
     identifiers could not be read). Served from the copy loaded during :func:`initialize`, so it does
     no file I/O on the caller's thread and never re-mints on a transient error."""
-    ids = _user_identifiers
+    ids = _entity_identifiers
     return str(ids.install_id) if ids is not None else None
 
 
-def set_user_id(uid) -> None:
-    """Associates an app user id with this installation. Accepts a 64-bit ``int`` or a UUID/GUID
-    ``str``. Assign only once per installation."""
+def _warn_set_user_id_deprecated() -> None:
+    """Issues the ``set_user_id`` deprecation warning the first time it is called in this process. Never
+    raises: a host running with ``-W error`` would otherwise get an exception from a public call."""
+    global _has_warned_set_user_id
+    if _has_warned_set_user_id:
+        return
+    _has_warned_set_user_id = True
+    try:
+        warnings.warn(
+            "set_user_id is deprecated; use set_entity_id (or reset_entity to switch entity) instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+    except Exception:
+        _log.warning("set_user_id: the deprecation warning was turned into an error by the host; ignored.")
 
-    def _do(d: KEventDispatcher) -> None:
+
+def set_user_id(uid) -> None:
+    """Associates an entity id with this installation. Accepts a 64-bit ``int`` or a UUID/GUID
+    ``str``. Assign only once per installation.
+
+    Deprecated: use :func:`set_entity_id`, which takes the same ids. A :class:`DeprecationWarning` is issued
+    on the first call in a process."""
+    _warn_set_user_id_deprecated()
+
+    def _do(_: KEventDispatcher) -> None:
         if isinstance(uid, bool) or not isinstance(uid, (int, str)):
             _log.error("set_user_id: expected int or str, got %s.", type(uid).__name__)
             return
@@ -641,21 +771,117 @@ def set_user_id(uid) -> None:
             except ValueError:
                 _log.error("set_user_id: '%s' is not a valid GUID string.", uid)
                 return
-        _persist_and_set_user_id(g, d)
+        _persist_and_assign_entity_id(g, "set_user_id", should_keep_stored=False)
 
     _with_dispatcher(_do)
 
 
-def _persist_and_set_user_id(g: KGuid, d: KEventDispatcher) -> None:
-    # Mutate the cached identifiers and persist; never reload from disk (which risks re-minting on a
-    # transient read error). If the cache is missing, init did not succeed, so give up.
-    ids = _user_identifiers
-    if ids is None:
-        return
-    ids.user_id = g
-    if _storage is not None:
-        _storage.save_identifiers(ids)
-    d.set_user_id(g)
+def _persist_and_assign_entity_id(entity: KGuid, caller: str, should_keep_stored: bool) -> None:
+    """Stores ``entity`` as the entity id, then writes the assignment event with the id the installation runs
+    under. With ``should_keep_stored``, an id already set stays and a different ``entity`` logs a warning naming
+    ``reset_entity``. A failed save is logged and the id then stays in memory for this run only. Runs under
+    ``_init_lock`` so a concurrent reset can't have this save write the old install id back."""
+    with _init_lock:
+        # Mutate the cached identifiers; never reload from disk (a transient error could re-mint).
+        ids, d = _entity_identifiers, _dispatcher
+        if ids is None or d is None:
+            return
+        if should_keep_stored and ids.entity_id not in (guid.EMPTY, entity):
+            _log.warning(
+                "%s: this installation already has entity %s; it is kept. "
+                "Call reset_entity to switch to another entity.",
+                caller,
+                ids.entity_id,
+            )
+        else:
+            # Saved on every accepted call, so a repeat retries a save that failed before.
+            ids.entity_id = entity
+            if _storage is not None and not _storage.save_identifiers(ids):
+                _log.warning("%s: the entity id is kept for this run only; it is not persisted.", caller)
+        d.assign_entity_id(ids.entity_id)
+
+
+def set_entity_id(entity_id: EntityId) -> None:
+    """Names the entity (the user, or on a project of another kind the account or device) this installation
+    reports for. Accepts a positive 64-bit ``int``, a GUID/UUID ``str`` or a :class:`uuid.UUID`, on every
+    project type.
+
+    The first call stores the id and writes an entity-id-assigned event. Once an id is set (by an earlier call,
+    :func:`set_user_id` or ``KeewanoConfig.entity_id``) it is kept: a call with another id logs a warning and a
+    call with the same id logs nothing, and both still write the event. The event carries no value: the stored id
+    travels in the batch header. Use :func:`reset_entity` to switch to another entity. An invalid id is logged and
+    ignored."""
+
+    def _do(_: KEventDispatcher) -> None:
+        entity = _entity_id(entity_id, "set_entity_id", "call ignored")
+        if entity is not None:
+            _persist_and_assign_entity_id(entity, "set_entity_id", should_keep_stored=True)
+
+    _with_dispatcher(_do)
+
+
+def _reset_identity(
+    d: KEventDispatcher,
+    old_ids: EntityIdentifiers,
+    store: KStorage,
+    config: KeewanoConfig,
+    entity_id: KGuid = guid.EMPTY,
+    caller: str = "reset_state",
+) -> EntityIdentifiers:
+    """The body of :func:`reset_state` and :func:`reset_entity`, testable without the globals. Resets ``d`` in
+    place:
+      1. Writes what was collected, under the old install id
+      2. Saves the new ids, with ``entity_id`` as the entity id, and switches ``d`` to them
+      3. Re-arms the pre-SDK report and reports the launch events (none on a generic project)
+    A process death at any point leaves either identity whole: the batches carry their install id in
+    their names. ``caller`` names the public call in the log. Returns the identifiers ``d`` runs under."""
+    d.persist_now()
+    new_ids = EntityIdentifiers(guid.new_guid(), entity_id)
+    if not store.save_identifiers(new_ids):
+        _log.error("%s: could not persist the new identifiers; call ignored.", caller)
+        return old_ids
+    d.switch_identity(new_ids.install_id, guid.new_guid(), entity_id)
+    try:
+        store.clear_pre_sdk_registration_marker()  # one pre-SDK report per install
+        _report_launch_events(d, config)
+    except Exception:
+        _log.exception("%s: post-switch step failed; identity was still reset.", caller)
+    return new_ids
+
+
+def _reset_under_lock(entity_id: KGuid, caller: str) -> None:
+    """Runs :func:`_reset_identity` with ``entity_id`` under ``_init_lock``. The dispatcher is unpublished while it
+    runs: an event reported mid-reset belongs to neither identity, so it is dropped."""
+    global _dispatcher, _entity_identifiers
+    with _init_lock:
+        d, store, ids, config = _dispatcher, _storage, _entity_identifiers, _config
+        if d is None or store is None or ids is None or config is None:
+            _log.warning("SDK not initialized; %s ignored. Call keewano_sdk.initialize() first.", caller)
+            return
+        _dispatcher = None
+        try:
+            _entity_identifiers = _reset_identity(d, ids, store, config, entity_id, caller)
+        except Exception:
+            _log.exception("%s: failed on _reset_identity", caller)
+
+        _dispatcher = d
+
+
+def reset_entity(new_entity_id: EntityId) -> None:
+    """Switches to another entity, e.g. on a change of account: a new install id and data session with
+    ``new_entity_id`` as the entity, and the launch events again (none on a generic project). No entity-id-assigned
+    event is written, the new batches already carry the id. Earlier events upload under the old identity; events
+    reported while it runs are dropped. An invalid id is logged and nothing changes."""
+    entity = _entity_id(new_entity_id, "reset_entity", "call ignored")
+    if entity is not None:
+        _reset_under_lock(entity, "reset_entity")
+
+
+def reset_state() -> None:
+    """Forgets the entity, e.g. on logout: a new install id and data session with no entity id, and the
+    launch events again (none on a generic project). Earlier events upload under the old identity; events reported
+    while it runs are dropped."""
+    _reset_under_lock(guid.EMPTY, "reset_state")
 
 
 # --------------------------------------------------------------------------------------------
@@ -1075,6 +1301,9 @@ class KeewanoSDK:
     report_user_registered_before_sdk_integration = staticmethod(report_user_registered_before_sdk_integration)
     get_install_id = staticmethod(get_install_id)
     set_user_id = staticmethod(set_user_id)
+    set_entity_id = staticmethod(set_entity_id)
+    reset_entity = staticmethod(reset_entity)
+    reset_state = staticmethod(reset_state)
     report_button_click = staticmethod(report_button_click)
     report_window_open = staticmethod(report_window_open)
     report_window_close = staticmethod(report_window_close)

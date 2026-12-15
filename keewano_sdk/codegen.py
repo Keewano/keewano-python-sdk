@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 
 from . import sdk, server_sdk
-from .server_sdk import UserId
+from .config import EntityId
 from .internal.events import KEvents
 
 _CUSTOM_ID_MIN = KEvents.CUSTOM_EVENT_ID_MIN
@@ -131,32 +131,34 @@ class KeewanoCodegen:
 
 class KeewanoServerCodegen:
     """Server-side counterpart of :class:`KeewanoCodegen` (see :mod:`keewano_sdk.server_sdk`): the same
-    payload types and checks, with the end user's id first. The generated module's
-    ``server_report_<name>(user_id, …)`` wrappers forward here; apps call those, not this class."""
+    payload types and checks, with the entity's id first. The generated module's
+    ``server_report_<name>(entity_id, …)`` wrappers forward here; apps call those, not this class."""
 
     @staticmethod
-    def report_custom_event(user_id: UserId, event_id: int) -> None:
+    def report_custom_event(entity_id: EntityId, event_id: int) -> None:
         if _is_custom_id(event_id, "report_custom_event"):
-            server_sdk._with_user_dispatcher("report_custom_event", user_id, lambda d, u: d.add_event(u, event_id))
-
-    @staticmethod
-    def report_custom_event_int(user_id: UserId, event_id: int, value: int) -> None:
-        if _is_custom_id(event_id, "report_custom_event_int") and sdk._int32(value, "value", "report_custom_event_int"):
-            server_sdk._with_user_dispatcher(
-                "report_custom_event_int", user_id, lambda d, u: d.add_event_int(u, event_id, value)
+            server_sdk._with_entity_dispatcher(
+                "report_custom_event", entity_id, lambda d, entity: d.add_event(entity, event_id)
             )
 
     @staticmethod
-    def report_custom_event_uint(user_id: UserId, event_id: int, value: int) -> None:
+    def report_custom_event_int(entity_id: EntityId, event_id: int, value: int) -> None:
+        if _is_custom_id(event_id, "report_custom_event_int") and sdk._int32(value, "value", "report_custom_event_int"):
+            server_sdk._with_entity_dispatcher(
+                "report_custom_event_int", entity_id, lambda d, entity: d.add_event_int(entity, event_id, value)
+            )
+
+    @staticmethod
+    def report_custom_event_uint(entity_id: EntityId, event_id: int, value: int) -> None:
         if _is_custom_id(event_id, "report_custom_event_uint") and sdk._count(
             value, "value", "report_custom_event_uint"
         ):
-            server_sdk._with_user_dispatcher(
-                "report_custom_event_uint", user_id, lambda d, u: d.add_event_uint(u, event_id, value)
+            server_sdk._with_entity_dispatcher(
+                "report_custom_event_uint", entity_id, lambda d, entity: d.add_event_uint(entity, event_id, value)
             )
 
     @staticmethod
-    def report_custom_event_bool(user_id: UserId, event_id: int, value: bool) -> None:
+    def report_custom_event_bool(entity_id: EntityId, event_id: int, value: bool) -> None:
         if not _is_custom_id(event_id, "report_custom_event_bool"):
             return
         if not isinstance(value, bool):
@@ -164,29 +166,31 @@ class KeewanoServerCodegen:
                 "report_custom_event_bool: 'value' must be a bool, got %s; event dropped.", type(value).__name__
             )
             return
-        server_sdk._with_user_dispatcher(
-            "report_custom_event_bool", user_id, lambda d, u: d.add_event_bool(u, event_id, value)
+        server_sdk._with_entity_dispatcher(
+            "report_custom_event_bool", entity_id, lambda d, entity: d.add_event_bool(entity, event_id, value)
         )
 
     @staticmethod
-    def report_custom_event_float(user_id: UserId, event_id: int, value: float) -> None:
+    def report_custom_event_float(entity_id: EntityId, event_id: int, value: float) -> None:
         if _is_custom_id(event_id, "report_custom_event_float") and _float_ok(value, "report_custom_event_float"):
-            server_sdk._with_user_dispatcher(
-                "report_custom_event_float", user_id, lambda d, u: d.add_event_float(u, event_id, value)
+            server_sdk._with_entity_dispatcher(
+                "report_custom_event_float", entity_id, lambda d, entity: d.add_event_float(entity, event_id, value)
             )
 
     @staticmethod
-    def report_custom_event_str(user_id: UserId, event_id: int, value: str) -> None:
+    def report_custom_event_str(entity_id: EntityId, event_id: int, value: str) -> None:
         if not _is_custom_id(event_id, "report_custom_event_str"):
             return
         checked = sdk._name(value, "value", "report_custom_event_str")
         if checked is not None:
-            server_sdk._with_user_dispatcher(
-                "report_custom_event_str", user_id, lambda d, u: d.add_event_str(u, event_id, checked)
+            server_sdk._with_entity_dispatcher(
+                "report_custom_event_str", entity_id, lambda d, entity: d.add_event_str(entity, event_id, checked)
             )
 
     @staticmethod
-    def report_custom_event_ushort_pair(user_id: UserId, event_id: int, x: int, y: int) -> None:
+    def report_custom_event_ushort_pair(entity_id: EntityId, event_id: int, x: int, y: int) -> None:
         caller = "report_custom_event_ushort_pair"
         if _is_custom_id(event_id, caller) and sdk._count16(x, "x", caller) and sdk._count16(y, "y", caller):
-            server_sdk._with_user_dispatcher(caller, user_id, lambda d, u: d.add_event_ushort_pair(u, event_id, x, y))
+            server_sdk._with_entity_dispatcher(
+                caller, entity_id, lambda d, entity: d.add_event_ushort_pair(entity, event_id, x, y)
+            )

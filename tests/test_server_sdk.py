@@ -6,7 +6,6 @@ import struct
 import sys
 import tempfile
 import unittest
-import uuid
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +47,12 @@ class LifecycleTest(ServerFacadeBase):
         self.assertTrue(any("not initialized" in m for m in cm.output))
         self.assertFalse(server_sdk.is_initialized())
 
+    def test_report_with_an_invalid_entity_id_logs_that_the_event_is_dropped(self):
+        self._init()
+        with self.assertLogs("keewano_sdk", level="ERROR") as logs:
+            server_sdk.report_install_campaign(0, "promo")
+        self.assertIn("event dropped", logs.output[0])
+
     def test_blank_api_key_leaves_sdk_inert(self):
         with self.assertLogs("keewano_sdk", level="ERROR"):
             server_sdk.initialize(KeewanoServerConfig(api_key="  "))
@@ -64,7 +69,7 @@ class LifecycleTest(ServerFacadeBase):
             self._init(max_users=0, flush_interval=float("nan"), max_buffered_bytes=2.5)
         self.assertTrue(server_sdk.is_initialized())
         d = server_sdk._dispatcher
-        self.assertEqual(d._max_users, 10_000)
+        self.assertEqual(d._max_entities, 10_000)
         self.assertEqual(d._flush_interval, 15.0)
         self.assertEqual(d._max_buffered_bytes, 16 * 1024 * 1024)
         self.assertEqual(len(cm.output), 3)
@@ -126,24 +131,19 @@ class LifecycleTest(ServerFacadeBase):
         self._init()
         with self.assertLogs("keewano_sdk", level="ERROR"):
             server_sdk.flush("not-a-guid")
-        self.assertFalse(server_sdk._dispatcher._started)  # a rejected user id starts nothing
+        self.assertFalse(server_sdk._dispatcher._started)  # a rejected entity id starts nothing
 
     def test_facade_class_exposes_the_same_callables(self):
         self.assertIs(KeewanoServerSDK.report_ad_revenue, server_sdk.report_ad_revenue)
         self.assertIs(keewano_sdk.server_sdk, server_sdk)
 
 
-class UserIdTest(ServerFacadeBase):
-    def test_accepted_forms_map_like_the_client_set_user_id(self):
-        self.assertEqual(server_sdk._user(42, "t"), guid.from_uint64(42))
-        self.assertEqual(server_sdk._user(USER, "t"), guid.from_string(USER))
-        self.assertEqual(server_sdk._user(uuid.UUID(USER), "t"), guid.from_string(USER))
-
-    def test_rejected_forms(self):
-        for bad in (0, -1, 2**64, True, None, 1.5, "not-a-guid", "00000000-0000-0000-0000-000000000000"):
-            with self.subTest(bad=bad):
-                with self.assertLogs("keewano_sdk", level="ERROR"):
-                    self.assertIsNone(server_sdk._user(bad, "t"))
+class EntityIdTest(ServerFacadeBase):
+    def test_report_calls_accept_entity_id_by_keyword(self):
+        self._init()
+        server_sdk.report_game_language(entity_id=USER, language="en")
+        server_sdk.flush(entity_id=USER)
+        self.assertEqual(server_sdk._dispatcher.stats()["entities"], 1)
 
     def test_bad_user_drops_the_event(self):
         self._init()
@@ -153,7 +153,7 @@ class UserIdTest(ServerFacadeBase):
 
 
 class EndToEndTest(ServerFacadeBase):
-    def test_batches_carry_the_users_identity_in_headers(self):
+    def test_batches_carry_the_entity_identity_in_headers(self):
         with MockIngress(keep_alive=True) as srv:
             self._init(srv)
             server_sdk.report_in_app_purchase(USER, "gems", price_usd_cents=499)
@@ -208,6 +208,7 @@ class EndToEndTest(ServerFacadeBase):
             lambda: server_sdk.report_items_reset(USER, "x", "notalist"),
             lambda: KeewanoServerCodegen.report_custom_event_int(USER, 12, 1),
             lambda: KeewanoServerCodegen.report_custom_event_float(USER, 2500, float("inf")),
+            lambda: KeewanoServerCodegen.report_custom_event_float(USER, 2500, float("-inf")),
             # Every facade function's own payload checks.
             lambda: server_sdk.report_in_app_purchase(USER, "p", localized_price=1.0, currency_code=" "),
             lambda: server_sdk.report_in_app_purchase(USER, "p", price_usd_cents=-1),
@@ -319,7 +320,7 @@ class FacadeForkTest(ServerFacadeBase):
                 code = 1
                 try:
                     st = server_sdk._dispatcher.stats()
-                    if st["users"] == 0 and st["buffered_bytes"] == 0:
+                    if st["entities"] == 0 and st["buffered_bytes"] == 0:
                         server_sdk.report_game_language(2, "child")
                         server_sdk.shutdown(5)
                         code = 0
@@ -347,7 +348,7 @@ class GeneratedServerReportersTest(ServerFacadeBase):
         spec.loader.exec_module(module)
         return module
 
-    def test_server_reporters_land_in_the_users_batch(self):
+    def test_server_reporters_land_in_the_entity_batch(self):
         generated = self._generated()
         with MockIngress() as srv:
             self._init(srv, custom_event_set=generated.CUSTOM_EVENT_SET)
@@ -362,12 +363,39 @@ class GeneratedServerReportersTest(ServerFacadeBase):
             self.assertEqual(struct.unpack_from("<H", body, 4)[0], 2500)
             self.assertEqual(struct.unpack_from("<HB", body, 10), (2501, 2))
 
+    def test_generated_server_int_wrapper_writes_int32(self):
+        generated = self._generated()
+        with MockIngress() as srv:
+            self._init(srv, custom_event_set=generated.CUSTOM_EVENT_SET)
+            generated.server_report_score_delta(USER, -5)
+            server_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) == 1))
+            body = srv.batch_posts[0][1]
+            self.assertEqual((struct.unpack_from("<H", body, 4)[0], body[6:]), (2502, b"\xfb\xff\xff\xff"))
+
+    def test_generated_server_float_wrapper_writes_float32(self):
+        generated = self._generated()
+        with MockIngress() as srv:
+            self._init(srv, custom_event_set=generated.CUSTOM_EVENT_SET)
+            generated.server_report_difficulty_multiplier(USER, 1.25)
+            server_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) == 1))
+            body = srv.batch_posts[0][1]
+            self.assertEqual((struct.unpack_from("<H", body, 4)[0], body[6:]), (2503, b"\x00\x00\xa0\x3f"))
+
     def test_server_reporter_validates_the_user(self):
         generated = self._generated()
         self._init()
         with self.assertLogs("keewano_sdk", level="ERROR"):
             generated.server_report_save_world("not-a-guid")
         self.assertEqual(server_sdk._dispatcher.stats()["buffered_bytes"], 0)
+
+
+class CodegenBridgeKeywordTest(ServerFacadeBase):
+    def test_bridge_accepts_entity_id_by_keyword(self):
+        self._init()
+        KeewanoServerCodegen.report_custom_event(entity_id=USER, event_id=2500)
+        self.assertGreater(server_sdk._dispatcher.stats()["buffered_bytes"], 0)
 
 
 class OnboardingMilestoneTest(ServerFacadeBase):

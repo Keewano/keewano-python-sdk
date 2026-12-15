@@ -108,7 +108,7 @@ class BinaryFormatTest(unittest.TestCase):
         # fourCC "KWUB" = 0x57554242, little-endian.
         self.assertEqual(struct.unpack_from("<I", raw, 0)[0], 0x57554242)
         self.assertEqual(struct.unpack_from("<I", raw, 4)[0], CURRENT_BATCH_VERSION)
-        # userId (16) at offset 8, dataSessionId (16) at 24, batchNum (int32) at 40.
+        # entityId (16) at offset 8, dataSessionId (16) at 24, batchNum (int32) at 40.
         self.assertEqual(struct.unpack_from("<i", raw, 40)[0], 7)
         self.assertEqual(struct.unpack_from("<I", raw, 44)[0], 1000)  # batchStartTime
         self.assertEqual(struct.unpack_from("<I", raw, 48)[0], 2000)  # batchEndTime
@@ -234,7 +234,7 @@ class BinaryFormatTest(unittest.TestCase):
         self.assertEqual(dst.batch_num, 3)
         self.assertEqual(dst.batch_start_time, 111)
         self.assertEqual(dst.batch_end_time, 222)
-        self.assertEqual(str(dst.user_id), str(src.user_id))
+        self.assertEqual(str(dst.entity_id), str(src.entity_id))
         self.assertEqual(dst.data.to_bytes(), src.data.to_bytes())
 
 

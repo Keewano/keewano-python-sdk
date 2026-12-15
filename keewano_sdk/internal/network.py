@@ -23,6 +23,11 @@ Reuse rules:
 Redirects are not followed (a 3xx is a non-2xx answer, i.e. ``REJECTED``), and HTTP(S) proxy
 environment variables are not honoured.
 
+A ``429`` or ``503`` is ``THROTTLED``, not ``REJECTED``: the ingress is asking every client to slow
+down, so the batch is held without counting toward the drop budget, and ``throttle_wait_ms`` carries
+how long the server asked to wait (from ``Retry-After``). The custom-event lookup and registration go
+through the same gateway and report a throttle the same way.
+
 Owns everything URL/credential related: it derives the ingress and custom-event endpoints from
 ``base_endpoint`` and holds the ``app_secret`` and optional ``proxy_auth_bearer``. Every request is
 built through ``_common_headers``, the single place that applies the headers common to all requests
@@ -36,6 +41,7 @@ import enum
 import http.client
 import logging
 import os
+import random
 import ssl
 import threading
 import time
@@ -60,6 +66,37 @@ _HTTP_OK = 200
 _HTTP_CREATED = 201
 _HTTP_NO_CONTENT = 204
 
+#: Statuses that mean "slow down": the gateway answers its rate limits with 429, and the ingress sheds
+#: load with 503. Retrying them is always right, so they never count toward the drop budget.
+_THROTTLE_STATUS = frozenset((429, 503))
+#: Floor of an honored ``Retry-After``, so a ``0`` cannot turn into a tight retry loop.
+_MIN_RETRY_AFTER_MS = 1_000
+#: Ceiling of an honored ``Retry-After``, so one wrong or hostile header cannot stop uploads for hours.
+_MAX_RETRY_AFTER_MS = 300_000
+#: Each wait is stretched by a random 0-20 %, so a project's clients throttled at the same moment do
+#: not all retry on the same second and get throttled again.
+_RETRY_AFTER_JITTER = 0.2
+
+
+def _compute_throttle_wait_ms(header: Optional[str]) -> Optional[int]:
+    """Returns how long to hold uploads after a throttled response, from its ``Retry-After`` header:
+    delta-seconds clamped to ``_MIN_RETRY_AFTER_MS``-``_MAX_RETRY_AFTER_MS``, plus up to
+    ``_RETRY_AFTER_JITTER`` of random jitter. Returns None for a missing header, an HTTP-date, or
+    anything else that is not a non-negative integer; the caller then uses its own back-off."""
+    if header is None:
+        return None
+    seconds = header.strip()
+    if not (seconds.isascii() and seconds.isdigit()):
+        return None
+    seconds = seconds.lstrip("0") or "0"
+    # Longer than the ceiling is over it anyway, and int() refuses strings past 4300 digits (3.11+).
+    if len(seconds) > len(str(_MAX_RETRY_AFTER_MS // 1000)):
+        seconds = str(_MAX_RETRY_AFTER_MS // 1000)
+    wait_ms = min(max(int(seconds) * 1000, _MIN_RETRY_AFTER_MS), _MAX_RETRY_AFTER_MS)
+    # Jitter only spreads retries out, so a non-cryptographic generator is enough.
+    jittered_wait_ms = int(wait_ms * (1 + random.uniform(0, _RETRY_AFTER_JITTER)))  # NOSONAR
+    return jittered_wait_ms
+
 
 class SendResult(enum.Enum):
     """The outcome of trying to upload one batch. Splitting these apart matters: "the ingress
@@ -75,16 +112,19 @@ class SendResult(enum.Enum):
     REJECTED = 2
     #: No HTTP response at all (DNS, connect, TLS, timeout). The server is presumed unreachable.
     UNREACHABLE = 3
+    #: 429 or 503: the batch is fine, but nothing should be sent for ``KNetwork.throttle_wait_ms``.
+    THROTTLED = 4
 
 
 class CustomEventLookup:
     """Result of a custom-event mapping lookup call (get_custom_event_ids)."""
 
-    __slots__ = ("has_mapping", "need_to_register")
+    __slots__ = ("has_mapping", "need_to_register", "is_throttled")
 
-    def __init__(self, has_mapping: bool, need_to_register: bool) -> None:
+    def __init__(self, has_mapping: bool, need_to_register: bool, is_throttled: bool = False) -> None:
         self.has_mapping = has_mapping
         self.need_to_register = need_to_register
+        self.is_throttled = is_throttled
 
 
 class KNetwork:
@@ -109,6 +149,9 @@ class KNetwork:
         self._conn: Optional[http.client.HTTPConnection] = None
         self._last_used = 0.0
         self._ssl_context: Optional[ssl.SSLContext] = None
+        # After a throttled request: how long to hold uploads, or None when the response carried no usable
+        # Retry-After. Read by the one thread that sends, right after the request returns.
+        self.throttle_wait_ms: Optional[int] = None
         _instances.add(self)
 
     def _common_headers(self) -> dict:
@@ -165,9 +208,12 @@ class KNetwork:
             except Exception:
                 pass
 
-    def _request(self, method: str, path: str, body: Optional[bytes], headers: dict) -> Optional[int]:
-        """Performs one request on the kept-alive connection. Returns the HTTP status, or None when no
-        response was received at all (the ingress is unreachable)."""
+    def _request(
+        self, method: str, path: str, body: Optional[bytes], headers: dict
+    ) -> Optional[http.client.HTTPResponse]:
+        """Performs one request on the kept-alive connection. Returns the fully read response (its
+        status and headers stay readable), or None when no response was received at all (the ingress
+        is unreachable)."""
         if self._scheme not in ("http", "https") or not self._host:
             return None
         with self._lock:
@@ -177,12 +223,11 @@ class KNetwork:
                     conn.request(method, path, body=body, headers=headers)
                     resp = conn.getresponse()
                     resp.read()  # drain: the connection can only be reused once the body is consumed
-                    status = resp.status
                     if resp.will_close:
                         self._close_locked()
                     else:
                         self._last_used = time.monotonic()
-                    return status
+                    return resp
                 except _STALE_CONNECTION_ERRORS:
                     self._close_locked()
                     if not reused:
@@ -195,10 +240,19 @@ class KNetwork:
 
     # --- Requests -------------------------------------------------------------------------------
 
+    def _record_throttle(self, response: http.client.HTTPResponse) -> bool:
+        """Returns whether ``response`` is a 429/503, setting :attr:`throttle_wait_ms` from its
+        ``Retry-After`` when it is. The caller resets :attr:`throttle_wait_ms` first."""
+        if response.status not in _THROTTLE_STATUS:
+            return False
+        self.throttle_wait_ms = _compute_throttle_wait_ms(response.getheader("Retry-After"))
+        return True
+
     def send_batch(self, batch: KBatch, test_user: Optional[str]) -> SendResult:
         """Sends a single batch. The event bytes go in the body; metadata travels in headers.
 
-        Returns :class:`SendResult`: ``ACCEPTED`` on 2xx, ``REJECTED`` on any other HTTP response,
+        Returns :class:`SendResult`: ``ACCEPTED`` on 2xx, ``THROTTLED`` on 429/503 (with
+        :attr:`throttle_wait_ms` set from ``Retry-After``), ``REJECTED`` on any other HTTP response,
         ``UNREACHABLE`` when no response was received at all.
         """
         headers = self._common_headers()
@@ -206,7 +260,7 @@ class KNetwork:
             {
                 "Content-Type": "application/octet-stream",
                 "K-InstallId": str(batch.install_id),
-                "K-Uid": str(batch.user_id),
+                "K-Uid": str(batch.entity_id),
                 "K-DS": str(batch.data_session_id),
                 "K-Batch": str(batch.batch_num),
                 "K-BatchStartTime": str(batch.batch_start_time),
@@ -221,32 +275,52 @@ class KNetwork:
         # Slice through a memoryview so bounding the buffer to its used length is a view, not a copy;
         # only the final bytes() materializes (one copy, so the body cannot change while it is sent).
         body = bytes(memoryview(batch.data.raw_buffer())[: batch.data.length])
-        status = self._request("POST", self._ingress_path, body, headers)
-        if status is None:
+        response = self._request("POST", self._ingress_path, body, headers)
+        self.throttle_wait_ms = None
+        if response is None:
             return SendResult.UNREACHABLE
-        return SendResult.ACCEPTED if 200 <= status <= 299 else SendResult.REJECTED
+        if 200 <= response.status <= 299:
+            return SendResult.ACCEPTED
+        if self._record_throttle(response):
+            _log.debug(
+                "Keewano ingress throttled batch %d with status %d (Retry-After %r).",
+                batch.batch_num,
+                response.status,
+                response.getheader("Retry-After"),
+            )
+            return SendResult.THROTTLED
+        return SendResult.REJECTED
 
     def get_custom_event_ids(self, ce_version: int) -> CustomEventLookup:
         """Checks whether the backend already knows the custom-event mapping for ``ce_version``.
 
         Returns a lookup whose ``has_mapping`` is true if it does; otherwise ``need_to_register``
-        is set when the backend reports 204 No Content.
+        is set when the backend reports 204 No Content, and ``is_throttled`` on 429/503 (with
+        :attr:`throttle_wait_ms` set from ``Retry-After``).
         """
         headers = self._common_headers()
         headers["K-CustomEventHash"] = str(ce_version)
-        status = self._request("GET", self._ce_reg_path, None, headers)
+        response = self._request("GET", self._ce_reg_path, None, headers)
+        self.throttle_wait_ms = None
+        status = None if response is None else response.status
         if status == _HTTP_OK:
             return CustomEventLookup(has_mapping=True, need_to_register=False)
         if status == _HTTP_NO_CONTENT:
             return CustomEventLookup(has_mapping=False, need_to_register=True)
+        if response is not None and self._record_throttle(response):
+            return CustomEventLookup(has_mapping=False, need_to_register=False, is_throttled=True)
         return CustomEventLookup(has_mapping=False, need_to_register=False)
 
-    def register_custom_events(self, version: int, event_count: int, gzip_data: bytes) -> bool:
+    def register_custom_events(self, version: int, event_count: int, gzip_data: bytes) -> SendResult:
         """Registers a custom-event definition set with the backend.
 
         ``gzip_data`` is the **already gzip-compressed** definitions payload (as stored in a
         :class:`~keewano_sdk.internal.custom_event_set.CustomEventSet`); it is sent verbatim with a
         ``Content-Encoding: gzip`` header.
+
+        Returns :class:`SendResult`: ``ACCEPTED`` on 200/201, ``THROTTLED`` on 429/503 (with
+        :attr:`throttle_wait_ms` set from ``Retry-After``), ``REJECTED`` on any other HTTP response,
+        ``UNREACHABLE`` when no response was received at all.
         """
         headers = self._common_headers()
         headers.update(
@@ -257,8 +331,15 @@ class KNetwork:
                 "Content-Type": "application/octet-stream",
             }
         )
-        status = self._request("POST", self._ce_reg_path, gzip_data, headers)
-        return status in (_HTTP_OK, _HTTP_CREATED)
+        response = self._request("POST", self._ce_reg_path, gzip_data, headers)
+        self.throttle_wait_ms = None
+        if response is None:
+            return SendResult.UNREACHABLE
+        if response.status in (_HTTP_OK, _HTTP_CREATED):
+            return SendResult.ACCEPTED
+        if self._record_throttle(response):
+            return SendResult.THROTTLED
+        return SendResult.REJECTED
 
 
 #: Every live transport, so a forked child can drop the connections it inherited.

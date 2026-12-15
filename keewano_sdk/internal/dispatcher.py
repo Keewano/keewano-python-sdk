@@ -15,6 +15,9 @@ Design:
    is preserved. A *refused* batch (vs an unreachable server) is retried up to ``MAX_BATCH_ATTEMPTS``
    times; past that it is replaced with a BATCH_DROPPED marker so one poison batch can't stall the
    queue forever.
+ * **Throttle-aware.** A *throttled* batch (429/503) is never counted toward that budget: nothing is
+   sent until the server's ``Retry-After`` (plus jitter) has passed, or ``_IDLE_WAIT_MS`` without a
+   usable header. New events still reach disk meanwhile, but they never start an upload early.
 
 Lock order, where more than one is held: ``_flush_lock`` -> ``_queue_lock`` -> ``_swap_lock``.
 """
@@ -22,10 +25,11 @@ Lock order, where more than one is held: ``_flush_lock`` -> ``_queue_lock`` -> `
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
-from typing import Dict, List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from ..item import Item
 from . import encoding, guid, serializer
@@ -63,6 +67,8 @@ FLUSH_INTERVAL_MS = 180_000
 #: otherwise block the queue behind it indefinitely. In-memory, so a restart gives a fresh budget.
 MAX_BATCH_ATTEMPTS = 10
 
+_BATCH_FILE_EXTENSION = ".kwub"
+
 # Re-exported: the caps live with the encoders but are part of this module's long-standing surface.
 MAX_ITEMS_PER_EVENT = encoding.MAX_ITEMS_PER_EVENT
 MAX_EVENT_STRING_CHARS = encoding.MAX_EVENT_STRING_CHARS
@@ -86,11 +92,14 @@ class _AutoResetEvent:
 
 
 class _PendingBatchInfo:
-    __slots__ = ("batch_end_time", "batch_num", "size")
+    """A batch file waiting to be uploaded, under the install id its name carries."""
 
-    def __init__(self, batch_end_time: int, batch_num: int, size: int) -> None:
+    __slots__ = ("batch_end_time", "batch_num", "install_id", "size")
+
+    def __init__(self, batch_end_time: int, batch_num: int, install_id: KGuid, size: int) -> None:
         self.batch_end_time = batch_end_time
         self.batch_num = batch_num
+        self.install_id = install_id
         self.size = size
 
 
@@ -102,7 +111,7 @@ class KEventDispatcher:
         app_secret: str,
         initial_consent: UserConsentState,
         install_id: KGuid,
-        initial_user_id: KGuid,
+        initial_entity_id: KGuid,
         data_session_id: KGuid,
         sdk_version: str,
         proxy_auth_bearer: Optional[str] = None,
@@ -110,8 +119,7 @@ class KEventDispatcher:
         disk_usage_limit: int = _DISK_USAGE_LIMIT,
     ) -> None:
         # Guards _in_batch/_sending_batch and the fields the app threads share with the send thread.
-        # Plain (non-reentrant) Lock: no path re-acquires it while held — the one writer that runs
-        # under it, report_onboarding_milestone, calls the lock-free _write_locked.
+        # Plain (non-reentrant) Lock: no path re-acquires it while held.
         self._swap_lock = threading.Lock()
         # Serializes collect-and-persist so the send thread and a synchronous crash-path flush cannot
         # interleave. Only ever held across *local disk* work — never across network I/O.
@@ -122,14 +130,16 @@ class KEventDispatcher:
         self._ready_to_send = _AutoResetEvent()
         self._cancelled = threading.Event()
 
-        self._in_batch = KBatch(install_id, initial_user_id, data_session_id)
-        self._sending_batch = KBatch(install_id, initial_user_id, data_session_id)
+        self._in_batch = KBatch(install_id, initial_entity_id, data_session_id)
+        self._sending_batch = KBatch(install_id, initial_entity_id, data_session_id)
 
         self._frame_timestamp = self._now_seconds()
         self._user_consent_state = initial_consent
 
+        # Changed by switch_identity; _install_id names the batch files an earlier version wrote, at the
+        # first load, so it is guarded by _queue_lock, and _entity_id by _swap_lock.
         self._install_id = install_id
-        self._user_id = initial_user_id
+        self._entity_id = initial_entity_id
         self._work_folder = working_directory
         self._disk_usage_limit = disk_usage_limit
 
@@ -141,9 +151,9 @@ class KEventDispatcher:
         self._pending_batches_loaded = False
         # Consecutive refusals of the current head batch. Send-thread-only, so it needs no lock.
         self._head_batch_attempts = 0
+        # time.monotonic() before which nothing is uploaded, set by a throttled send. Send-thread-only.
+        self._throttled_until = 0.0
 
-        self._onboarding_milestones: Optional[Dict[str, int]] = None
-        self._onboarding_dirty = False
         self._test_user_name: Optional[str] = None
         self._send_test_user_name: Optional[str] = None
         self._test_user_name_to_persist: Optional[str] = None
@@ -195,6 +205,40 @@ class KEventDispatcher:
             self._ready_to_send.set()
             return self._user_consent_state
 
+    # --- Identity reset -------------------------------------------------------------------------
+
+    @staticmethod
+    def _assign_identity(
+        batch: KBatch, install_id: KGuid, data_session_id: KGuid, entity_id: KGuid = guid.EMPTY
+    ) -> None:
+        """Empties ``batch`` and gives it a new identity: ``install_id``, ``data_session_id`` and ``entity_id``
+        (none by default), batch number 0. Caller holds ``_swap_lock``."""
+        batch.install_id = install_id
+        batch.entity_id = entity_id
+        batch.data_session_id = data_session_id
+        batch.batch_num = 0
+        batch.data.set_length(0)
+        batch.cut_positions.clear()
+
+    def switch_identity(self, install_id: KGuid, data_session_id: KGuid, entity_id: KGuid = guid.EMPTY) -> None:
+        """Moves to a new install id and data session under ``entity_id`` (no entity id by default). No entity-id
+        assignment event is written: the new batches already carry the id.
+        Events not yet persisted are dropped. The batches on disk carry the old install id in their names,
+        so they still upload under the old identity."""
+        self._flush_deferred_writes()
+        # _flush_lock: a persist in progress is done with the sending batch before it is emptied.
+        with self._flush_lock:
+            with self._queue_lock:
+                self._install_id = install_id
+                # Past the batches on disk, as at load: same-second batches upload in (end, num) order.
+                self._next_batch_num = 0
+
+            # _swap_lock: report calls append under it, so none can land in a half-assigned batch.
+            with self._swap_lock:
+                self._entity_id = entity_id
+                self._assign_identity(self._in_batch, install_id, data_session_id, entity_id)
+                self._assign_identity(self._sending_batch, install_id, data_session_id, entity_id)
+
     # --- Background send loop -------------------------------------------------------------------
 
     def _send_thread_func(self) -> None:
@@ -233,8 +277,13 @@ class KEventDispatcher:
         with self._queue_lock:
             queue_empty = not self._pending_batches
         consent_pending = self._user_consent_state == UserConsentState.PENDING
+        # Rounded up: waking a fraction of a ms early would find the throttle still on and fall to the 30 s idle wait.
+        throttle_remaining_ms = math.ceil((self._throttled_until - time.monotonic()) * 1000)
 
-        if not uploads_progressing:
+        if throttle_remaining_ms > 0:
+            # Capped so events arriving mid-throttle still reach disk on the flush cadence; waking uploads nothing.
+            timeout = min(throttle_remaining_ms, _IDLE_WAIT_MS)
+        elif not uploads_progressing:
             timeout = _IDLE_WAIT_MS
         elif consent_pending:
             timeout = _IDLE_WAIT_MS
@@ -303,7 +352,7 @@ class KEventDispatcher:
     def _purge_pending_batches(self) -> None:
         """Deletes every batch file still on disk. Caller holds _queue_lock."""
         for info in self._pending_batches:
-            self._delete_file(self._batch_filename_for(info.batch_end_time, info.batch_num))
+            self._delete_file(self._batch_filename_for(info))
         self._pending_batches.clear()
         self._head_batch_attempts = 0
 
@@ -327,7 +376,7 @@ class KEventDispatcher:
             next_num = self._next_batch_num
 
         sending = self._sending_batch
-        sub_batch = KBatch(sending.install_id, sending.user_id, sending.data_session_id)
+        sub_batch = KBatch(sending.install_id, sending.entity_id, sending.data_session_id)
         sub_batch.custom_events_version = sending.custom_events_version
 
         last_read_pos = 0
@@ -343,8 +392,7 @@ class KEventDispatcher:
             sub_batch.batch_end_time = cut.last_event_time
             sub_batch.data.write_bytes(data_buff, last_read_pos, data_size)
 
-            written = serializer.save_to_file(sub_batch, self._batch_filename(sub_batch))
-            persisted.append(_PendingBatchInfo(sub_batch.batch_end_time, sub_batch.batch_num, written))
+            persisted.append(self._save_new_batch(sub_batch))
 
             last_read_pos = cut.pos
             slice_start = cut.last_event_time
@@ -358,8 +406,7 @@ class KEventDispatcher:
             sub_batch.batch_end_time = sending.batch_end_time
             sub_batch.data.write_bytes(data_buff, last_read_pos, remaining)
 
-            written = serializer.save_to_file(sub_batch, self._batch_filename(sub_batch))
-            persisted.append(_PendingBatchInfo(sub_batch.batch_end_time, sub_batch.batch_num, written))
+            persisted.append(self._save_new_batch(sub_batch))
 
         with self._queue_lock:
             self._pending_batches.extend(persisted)
@@ -374,16 +421,22 @@ class KEventDispatcher:
             num = self._next_batch_num
             self._next_batch_num += 1
         sending = self._sending_batch
-        reduced = KBatch(sending.install_id, sending.user_id, sending.data_session_id)
+        reduced = KBatch(sending.install_id, sending.entity_id, sending.data_session_id)
         reduced.batch_start_time = sending.batch_start_time
         reduced.batch_end_time = sending.batch_end_time
         reduced.custom_events_version = sending.custom_events_version
         reduced.batch_num = num
         encoding.batch_dropped(reduced.data, reduced.batch_start_time, KBatchDropReason.TOO_MANY_UNSENT_EVENTS)
 
-        written = serializer.save_to_file(reduced, self._batch_filename(reduced))
+        info = self._save_new_batch(reduced)
         with self._queue_lock:
-            self._pending_batches.append(_PendingBatchInfo(reduced.batch_end_time, reduced.batch_num, written))
+            self._pending_batches.append(info)
+
+    def _save_new_batch(self, batch: KBatch) -> _PendingBatchInfo:
+        """Writes ``batch`` and returns its queue entry."""
+        info = _PendingBatchInfo(batch.batch_end_time, batch.batch_num, batch.install_id, 0)
+        info.size = serializer.save_to_file(batch, self._batch_filename_for(info))
+        return info
 
     def _swap_batches(self) -> UserConsentState:
         """Swaps the collecting and sending batches; returns the consent state observed at the swap,
@@ -393,7 +446,7 @@ class KEventDispatcher:
             self._in_batch, self._sending_batch = self._sending_batch, self._in_batch
 
             self._in_batch.batch_num = 0
-            self._in_batch.user_id = self._user_id
+            self._in_batch.entity_id = self._entity_id
             self._in_batch.data.set_length(0)
             self._in_batch.cut_positions.clear()
 
@@ -401,6 +454,80 @@ class KEventDispatcher:
                 self._send_test_user_name = self._test_user_name
                 self._test_user_name = None
             return self._user_consent_state
+
+    def _throttle_uploads(self) -> None:
+        """Holds every upload for the wait the throttled send asked for, or ``_IDLE_WAIT_MS`` when it
+        carried no usable ``Retry-After``. Send-thread-only."""
+        wait_ms = self._network.throttle_wait_ms
+        if wait_ms is None:
+            wait_ms = _IDLE_WAIT_MS
+        self._throttled_until = time.monotonic() + wait_ms / 1000.0
+        with self._queue_lock:
+            pending = len(self._pending_batches)
+        _log.debug("Keewano uploads paused for %d ms by ingress throttling; %d batches pending.", wait_ms, pending)
+
+    def _on_head_batch_failed(self, info: _PendingBatchInfo, result: SendResult, head_moved: bool) -> None:
+        """Applies a failed upload of the head batch ``info``: a throttle holds every upload, a refusal
+        counts toward ``MAX_BATCH_ATTEMPTS``, and an unreachable server only ends the cycle.
+        ``head_moved`` means batches ahead of it were settled this cycle. Send-thread-only."""
+        # The head moved, so this batch's count starts fresh rather than inheriting the previous head's.
+        if head_moved:
+            self._head_batch_attempts = 0
+        if result == SendResult.THROTTLED:
+            self._throttle_uploads()
+            return
+        if result != SendResult.REJECTED:
+            return
+
+        self._head_batch_attempts += 1
+        # A refusal is retryable (the ingress ACKs unfixable batches with 200), but a batch refused
+        # forever would block the queue: past the budget, a BATCH_DROPPED marker replaces it and shows the gap.
+        if self._head_batch_attempts >= MAX_BATCH_ATTEMPTS:
+            _log.error("Batch %d was refused %d times; dropping its events.", info.batch_num, self._head_batch_attempts)
+            # TODO: switch to KBatchDropReason.SEND_FAILED once the backend recognizes it;
+            # for now report a value the backend already understands so the gap is visible.
+            self._replace_with_drop_marker(info, KBatchDropReason.TOO_MANY_UNSENT_EVENTS)
+            self._head_batch_attempts = 0
+
+    def _upload_cycle(self, cycle: List[_PendingBatchInfo]) -> Tuple[int, bool]:
+        """Uploads ``cycle`` oldest first, stopping at the first failure. Returns how many batches at
+        its head were settled (delivered or unreadable) and whether it ended on a failure.
+        Send-thread-only."""
+        b = KBatch(self._install_id, guid.EMPTY, guid.EMPTY)
+        num_settled = 0
+
+        for info in cycle:
+            filename = self._batch_filename_for(info)
+
+            if serializer.load_from_file(filename, b) < 0:
+                # Unparseable or already gone: nothing to retry.
+                self._delete_file(filename)
+                num_settled += 1
+                continue
+            # The frame has no install id; the file name keeps the one the batch was collected under.
+            b.install_id = info.install_id
+
+            result = self._send_batch(b)
+            if result == SendResult.ACCEPTED:
+                self._delete_file(filename)
+                num_settled += 1
+                continue
+
+            self._on_head_batch_failed(info, result, head_moved=num_settled > 0)
+            return num_settled, True
+        return num_settled, False
+
+    def _pop_settled_batches(self, num_settled: int, failed: bool) -> None:
+        """Removes the ``num_settled`` batches a cycle settled from the head of the queue. Send-thread-only."""
+        if num_settled == 0:
+            return
+        with self._queue_lock:
+            # min guards the one case where the list shrinks underneath us: a consent
+            # withdrawal on another thread purges the whole queue mid-cycle.
+            for _ in range(min(num_settled, len(self._pending_batches))):
+                self._pending_batches.pop(0)
+        if not failed:
+            self._head_batch_attempts = 0
 
     def _send_pending_batches(self) -> bool:
         """Uploads up to ``_MAX_BATCHES_PER_CYCLE`` pending batches, oldest first. Returns False if
@@ -410,13 +537,17 @@ class KEventDispatcher:
         can be a single counter rather than per-batch state.
         Only a *refusal* is counted. An unreachable server means we never got a verdict on the batch,
         and counting those would turn any long offline stretch into data loss -- the exact opposite of
-        what an offline-first SDK should do."""
+        what an offline-first SDK should do. A throttled batch is not counted either, and while the
+        throttle lasts nothing is sent at all."""
         consent = self._user_consent_state
         if consent == UserConsentState.PENDING:
             return True
         if consent == UserConsentState.DENIED:
             with self._queue_lock:
                 self._purge_pending_batches()
+            return True
+        # Skipped, not failed: a throttle that ends before the next wait is chosen must drain, not idle 30 s.
+        if time.monotonic() < self._throttled_until:
             return True
 
         # Snapshot the head of the queue, then do the HTTP with no lock held: uploads can sit in a
@@ -426,95 +557,54 @@ class KEventDispatcher:
                 return True
             cycle = list(self._pending_batches[: min(_MAX_BATCHES_PER_CYCLE, len(self._pending_batches))])
 
-        b = KBatch(self._install_id, guid.EMPTY, guid.EMPTY)
-        num_settled = 0
-        failed = False
-
-        for info in cycle:
-            filename = self._batch_filename_for(info.batch_end_time, info.batch_num)
-
-            if serializer.load_from_file(filename, b) < 0:
-                # Unparseable or already gone: nothing to retry.
-                self._delete_file(filename)
-                num_settled += 1
-                continue
-
-            result = self._send_batch(b)
-            if result == SendResult.ACCEPTED:
-                self._delete_file(filename)
-                num_settled += 1
-                continue
-
-            failed = True
-            if result == SendResult.REJECTED:
-                # Anything settled earlier means the head moved, so this batch's count starts fresh.
-                if num_settled > 0:
-                    self._head_batch_attempts = 0
-                self._head_batch_attempts += 1
-
-                # The ingress deliberately keeps recoverable failures non-2xx (a 401/403 during a key
-                # rotation, a transient 400) so that we retry them, and ACKs permanently-invalid
-                # batches with 200 so we delete them. So a refusal means "try again", but a batch that
-                # will never be accepted would hold up the whole queue forever. Past the attempt budget,
-                # replace it with a BATCH_DROPPED marker (same as the disk cap): the events are gone
-                # either way, and a marker tells the backend a gap exists here rather than letting the
-                # batches simply stop arriving.
-                if self._head_batch_attempts >= MAX_BATCH_ATTEMPTS:
-                    _log.error(
-                        "Batch %d was refused %d times; dropping its events.", info.batch_num, self._head_batch_attempts
-                    )
-                    # TODO: switch to KBatchDropReason.SEND_FAILED once the backend recognizes it;
-                    # for now report a value the backend already understands so the gap is visible.
-                    self._replace_with_drop_marker(info, KBatchDropReason.TOO_MANY_UNSENT_EVENTS)
-                    self._head_batch_attempts = 0
-            break
-
-        if num_settled > 0:
-            with self._queue_lock:
-                # min guards the one case where the list shrinks underneath us: a consent
-                # withdrawal on another thread purges the whole queue mid-cycle.
-                for _ in range(min(num_settled, len(self._pending_batches))):
-                    self._pending_batches.pop(0)
-            if not failed:
-                self._head_batch_attempts = 0
+        num_settled, failed = self._upload_cycle(cycle)
+        self._pop_settled_batches(num_settled, failed)
         return not failed
 
     def _send_batch(self, b: KBatch) -> SendResult:
         """Upload of one batch. Consent states are filtered by the caller."""
         # Make sure the backend knows this batch's custom-event mapping before uploading; if we
         # can't (re)register right now, leave the batch on disk and retry later.
-        if not self._ensure_custom_events_registered(b.custom_events_version):
-            return SendResult.UNREACHABLE
+        ce_failure = self._ensure_custom_events_registered(b.custom_events_version)
+        if ce_failure is not None:
+            return ce_failure
         return self._network.send_batch(b, self._send_test_user_name)
 
-    def _ensure_custom_events_registered(self, ce_version: int) -> bool:
+    def _ensure_custom_events_registered(self, ce_version: int) -> Optional[SendResult]:
         """Ensures the backend has the custom-event mapping this batch was built against.
         Skips work when the version is 0 or already confirmed this run; otherwise asks the backend
         whether it has the mapping and, if not, loads the persisted set from disk and registers it.
-        Returns False (so the caller retries later) if the mapping can't be confirmed."""
+        Returns None once the mapping is confirmed. Otherwise returns the result the batch's upload
+        ends with, so the caller retries later: ``THROTTLED`` when the ingress throttled the lookup or
+        the registration (with ``KNetwork.throttle_wait_ms`` set), ``UNREACHABLE`` for any other failure."""
         if ce_version == 0 or ce_version == self._ce_map_version:
-            return True
+            return None
 
         lookup = self._network.get_custom_event_ids(ce_version)
+        if lookup.is_throttled:
+            return SendResult.THROTTLED
         has_mapping = lookup.has_mapping
         if lookup.need_to_register:
             ce_set = KStorage.load_custom_event_set_from_file(self._custom_event_set_filename(ce_version))
             if ce_set is None:
                 _log.error(f"Cannot load custom event from file {self._custom_event_set_filename(ce_version)}")
-                return False
-            has_mapping = self._network.register_custom_events(ce_set.version, ce_set.event_count, ce_set.gzip_data)
+                return SendResult.UNREACHABLE
+            registered = self._network.register_custom_events(ce_set.version, ce_set.event_count, ce_set.gzip_data)
+            if registered == SendResult.THROTTLED:
+                return SendResult.THROTTLED
+            has_mapping = registered == SendResult.ACCEPTED
 
         if not has_mapping:
-            return False
+            return SendResult.UNREACHABLE
         self._ce_map_version = ce_version
-        return True
+        return None
 
     def _replace_with_drop_marker(self, info: _PendingBatchInfo, reason: int) -> int:
         """Rewrites ``info``'s batch file in place as a single BATCH_DROPPED marker, keeping its slot
         in the queue. The batch's identity (ids, batch number, time span) is preserved; only the
         events are replaced.
         Returns the marker's size on disk, or -1 if the file could not be read."""
-        filename = self._batch_filename_for(info.batch_end_time, info.batch_num)
+        filename = self._batch_filename_for(info)
         marker = KBatch(guid.EMPTY, guid.EMPTY, guid.EMPTY)
         if serializer.load_from_file(filename, marker) < 0:
             return -1
@@ -608,12 +698,12 @@ class KEventDispatcher:
 
     # --- Public report API (invoked by the SDK facade) ------------------------------------------
 
-    def set_user_id(self, uid: KGuid) -> None:
+    def assign_entity_id(self, entity_id: KGuid) -> None:
         with self._swap_lock:
             self._refresh_now()
             self._mark_batch_start_if_needed()
-            self._user_id = uid
-            self._in_batch.user_id = uid
+            self._entity_id = entity_id
+            self._in_batch.entity_id = entity_id
             encoding.header(self._in_batch.data, self._frame_timestamp, KEvents.USER_ID_ASSIGNED)
             self._send_if_needed()
 
@@ -707,21 +797,7 @@ class KEventDispatcher:
         self.add_event_str(KEvents.ERROR_MSG, msg)
 
     def report_onboarding_milestone(self, milestone: str) -> None:
-        """Reports an onboarding milestone, numbering repeats as ``"x"``, ``"x (#2)"``, … across
-        launches. The disk write is deferred to the send thread (see :meth:`_flush_deferred_writes`)
-        so the FTUE funnel — the busiest stretch of a new user's session — keeps I/O off the caller."""
-        with self._swap_lock:
-            if self._onboarding_milestones is None:
-                self._onboarding_milestones = KStorage.load_onboarding_counters(self._onboarding_counters_file_name())
-            counters = self._onboarding_milestones
-
-            occurrences = counters.get(milestone, 0) + 1
-            counters[milestone] = occurrences
-            self._onboarding_dirty = True
-
-            name = f"{milestone} (#{occurrences})" if occurrences > 1 else milestone
-            # Lock-free variant: we already hold _swap_lock (which is non-reentrant).
-            self._write_locked(encoding.event_str, KEvents.ONBOARDING_MILESTONE, name)
+        self.add_event_str(KEvents.ONBOARDING_MILESTONE, milestone)
 
     def set_test_user_name(self, tester_name: str) -> None:
         """Marks this device as a test user. The disk write is deferred to the send thread."""
@@ -733,16 +809,8 @@ class KEventDispatcher:
     def _flush_deferred_writes(self) -> None:
         """Performs the disk writes deferred by the report methods. Runs on the send thread."""
         with self._swap_lock:
-            counters = (
-                dict(self._onboarding_milestones)
-                if (self._onboarding_dirty and self._onboarding_milestones is not None)
-                else None
-            )
-            self._onboarding_dirty = False
             tester = self._test_user_name_to_persist
             self._test_user_name_to_persist = None
-        if counters is not None:
-            KStorage.save_onboarding_counters(self._onboarding_counters_file_name(), counters)
         if tester is not None:
             KStorage.save_test_user_name(self._test_user_file_name(), tester)
 
@@ -756,20 +824,16 @@ class KEventDispatcher:
     def _now_seconds() -> int:
         return int(time.time())
 
-    def _batch_filename(self, batch: KBatch) -> str:
-        return self._batch_filename_for(batch.batch_end_time, batch.batch_num)
-
-    def _batch_filename_for(self, batch_end_time: int, batch_num: int) -> str:
-        return os.path.join(self._work_folder, f"{batch_end_time}_{batch_num}.kwub")
+    def _batch_filename_for(self, info: _PendingBatchInfo) -> str:
+        """``<end>_<num>_<installIdHex>.kwub``: the frame has no install id field, so the name carries it."""
+        name = f"{info.batch_end_time}_{info.batch_num}_{info.install_id.to_bytes().hex()}"
+        return os.path.join(self._work_folder, name + _BATCH_FILE_EXTENSION)
 
     def _custom_event_set_filename(self, version: int) -> str:
         return os.path.join(self._work_folder, f"{version}.map.gz")
 
     def _test_user_file_name(self) -> str:
         return os.path.join(self._work_folder, "test_user.info")
-
-    def _onboarding_counters_file_name(self) -> str:
-        return os.path.join(self._work_folder, "onboarding.counters")
 
     @staticmethod
     def _delete_file(filename: str) -> None:
@@ -779,23 +843,46 @@ class KEventDispatcher:
         except OSError:
             pass
 
+    def _pending_batch_info_for(self, file_name: str) -> Optional[_PendingBatchInfo]:
+        """Returns the queue entry for a batch file name, first renaming an ``<end>_<num>.kwub`` an earlier
+        version wrote so it carries this instance's install id. None if it isn't a batch name or the rename
+        failed; a failed rename is retried on the next launch."""
+        parts = file_name[: -len(_BATCH_FILE_EXTENSION)].split("_")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            timestamp = int(parts[0])
+            num = int(parts[1])
+            install_id_bytes = bytes.fromhex(parts[2]) if len(parts) == 3 else self._install_id.to_bytes()
+        except ValueError:
+            return None
+        if len(install_id_bytes) != 16:
+            return None
+
+        info = _PendingBatchInfo(timestamp, num, guid.from_bytes(install_id_bytes), 0)
+        path = self._batch_filename_for(info)
+        if len(parts) == 2:
+            try:
+                os.replace(os.path.join(self._work_folder, file_name), path)
+            except OSError:
+                _log.warning("Could not rename batch %s; it is retried on the next launch.", file_name)
+                return None
+        info.size = os.path.getsize(path)
+        return info
+
     def _load_unsent_batches_list(self, folder: str) -> List[_PendingBatchInfo]:
+        """Lists the batch files in ``folder``, oldest first (see :meth:`_pending_batch_info_for`)."""
         result: List[_PendingBatchInfo] = []
         try:
             if not os.path.isdir(folder):
                 return result
-            for entry in os.scandir(folder):
-                if not entry.name.endswith(".kwub"):
-                    continue
-                name_no_ext = entry.name[: -len(".kwub")]
-                parts = name_no_ext.split("_")
-                if len(parts) == 2:
-                    try:
-                        timestamp = int(parts[0])
-                        num = int(parts[1])
-                    except ValueError:
-                        continue
-                    result.append(_PendingBatchInfo(timestamp, num, entry.stat().st_size))
+            # Listed before any rename, so a renamed file can't be listed twice.
+            with os.scandir(folder) as entries:
+                file_names = [entry.name for entry in entries if entry.name.endswith(_BATCH_FILE_EXTENSION)]
+            for file_name in file_names:
+                info = self._pending_batch_info_for(file_name)
+                if info is not None:
+                    result.append(info)
             result.sort(key=lambda b: (b.batch_end_time, b.batch_num))
         except OSError:
             result.clear()

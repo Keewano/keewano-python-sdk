@@ -11,29 +11,30 @@ Quick start::
 
     keewano_sdk.initialize(KeewanoConfig(api_key="YOUR_KEEWANO_API_KEY", app_version="1.0.0"))
 
-    keewano_sdk.set_user_id(1234567890)
+    keewano_sdk.set_entity_id(1234567890)
     keewano_sdk.report_in_app_purchase("gems_100", price_usd_cents=499)
     keewano_sdk.report_in_app_purchase_items_granted("gems_100", [Item("gems", 100)])
 
-For a backend that reports on behalf of many end users, use :mod:`keewano_sdk.server_sdk` instead —
-every call there takes the user's id (see ``docs/server-side.md``)::
+For a backend that reports on behalf of many entities, use :mod:`keewano_sdk.server_sdk` instead —
+every call there takes the id of the entity it reports on (see ``docs/server-side.md``)::
 
     from keewano_sdk import server_sdk as keewano, KeewanoServerConfig
 
     keewano.initialize(KeewanoServerConfig(api_key="YOUR_KEEWANO_API_KEY"))
-    keewano.report_in_app_purchase(user_id, "gems_100", price_usd_cents=499)
+    keewano.report_in_app_purchase(entity_id, "gems_100", price_usd_cents=499)
 """
 
 from __future__ import annotations
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 from .ad_type import AdType
 from . import server_sdk
 from .codegen import KeewanoCodegen, KeewanoServerCodegen
-from .config import DEFAULT_ENDPOINT, KeewanoConfig, KeewanoServerConfig
+from .config import DEFAULT_ENDPOINT, EntityId, KeewanoConfig, KeewanoServerConfig, UserId
 from .internal.custom_event_set import CustomEventSet
 from .item import Item
+from .project_type import ProjectType
 from .sdk import (
     KeewanoSDK,
     flush,
@@ -67,15 +68,19 @@ from .sdk import (
     report_user_registered_before_sdk_integration,
     report_window_close,
     report_window_open,
+    reset_entity,
+    reset_state,
+    set_entity_id,
     set_user_consent,
     set_user_id,
     shutdown,
 )
-from .server_sdk import KeewanoServerSDK, UserId
+from .server_sdk import KeewanoServerSDK
 
 __all__ = [
     "__version__",
     "AdType",
+    "ProjectType",
     "CustomEventSet",
     "KeewanoCodegen",
     "Item",
@@ -85,6 +90,7 @@ __all__ = [
     "KeewanoServerConfig",
     "KeewanoServerSDK",
     "server_sdk",
+    "EntityId",
     "UserId",
     "DEFAULT_ENDPOINT",
     "initialize",
@@ -94,6 +100,9 @@ __all__ = [
     "report_user_registered_before_sdk_integration",
     "get_install_id",
     "set_user_id",
+    "set_entity_id",
+    "reset_entity",
+    "reset_state",
     "report_button_click",
     "report_window_open",
     "report_window_close",

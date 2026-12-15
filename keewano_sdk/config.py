@@ -5,10 +5,19 @@ Pass an instance to :func:`keewano_sdk.initialize`. Only ``api_key`` is required
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 from .internal.custom_event_set import CustomEventSet
+from .project_type import ProjectType
+
+#: The id of the entity the data is about, as ``KeewanoConfig.entity_id``, ``set_entity_id``, ``reset_entity`` and
+#: every server-side call take it: a positive 64-bit ``int`` (1..2^64-1), a GUID/UUID ``str``, or a :class:`uuid.UUID`.
+EntityId = Union[int, str, uuid.UUID]
+
+#: Deprecated alias of :data:`EntityId`, kept for generated code that imports it.
+UserId = EntityId
 
 #: Production Keewano ingress base URL.
 DEFAULT_ENDPOINT = "https://api.keewano.com/event/ingress/v1/data"
@@ -21,7 +30,8 @@ class KeewanoConfig:
     :param api_key: The Keewano project API key (JWT). Required.
     :param require_user_consent: If true, data is buffered locally but not sent until
         :func:`keewano_sdk.set_user_consent` is called (GDPR/CCPA). Defaults to False.
-    :param app_version: Your application's version string, reported with the launch burst.
+    :param app_version: Your application's version string, reported with the launch burst (not sent on a generic
+        project, which has no launch burst).
     :param data_dir: Directory for durable identifiers, consent, and pending batches. Defaults
         to a per-user application-data directory (see :func:`keewano_sdk.internal.paths`).
     :param disable_exception_tracking: If true, the SDK will not install a hook to auto-report
@@ -32,6 +42,15 @@ class KeewanoConfig:
         authenticating proxy. Leave None in production.
     :param custom_event_set: The codegen-produced custom-event definitions (None for none). See
         ``docs/custom-events.md``.
+    :param project_type: The kind of project the API key belongs to. Defaults to
+        :attr:`ProjectType.GENERIC`. A plain string is accepted when it is one of the :class:`ProjectType` values
+        (``"Generic"``, ``"Analytics"``, ``"GameAnalytics"``), in any case; any other value is logged and the
+        ``entity_id`` is ignored.
+    :param entity_id: On a generic project, the entity the data is about: a positive 64-bit ``int``, a GUID/UUID
+        ``str`` or a :class:`uuid.UUID`. It is the entity id of every batch from the first one. A different id at a
+        later initialization replaces the stored one under the same install id. On an ``ANALYTICS`` or
+        ``GAME_ANALYTICS`` project it is not given at initialization; it is logged and ignored there. None (the
+        default) leaves the entity id as the SDK assigned it.
     """
 
     api_key: str
@@ -45,12 +64,14 @@ class KeewanoConfig:
     #: The generated file, which lives in your app, builds it with
     #: :meth:`CustomEventSet.from_gzip_base64` and passes it here. None → no custom events.
     custom_event_set: Optional[CustomEventSet] = None
+    project_type: ProjectType = ProjectType.GENERIC
+    entity_id: Optional[EntityId] = None
 
 
 @dataclass
 class KeewanoServerConfig:
     """Configuration for the server-side SDK (:mod:`keewano_sdk.server_sdk`): one process reporting
-    events on behalf of many end users. See ``docs/server-side.md``.
+    events on behalf of many entities. See ``docs/server-side.md``.
 
     :param api_key: The Keewano project API key (JWT). Required.
     :param persistent_storage: True if ``data_dir`` survives a restart of this process (a VM, a
@@ -61,14 +82,14 @@ class KeewanoServerConfig:
     :param data_dir: Where batches are kept when ``persistent_storage`` is True. Several processes may
         share it (each leases its own locked sub-directory). Defaults to a per-user application-data
         directory. Ignored when ``persistent_storage`` is False.
-    :param flush_interval: Longest time (seconds) an event waits in a user's batch before the batch is
+    :param flush_interval: Longest time (seconds) an event waits in an entity's batch before the batch is
         sealed for upload. Longer means fewer, fuller batches; shorter means less data at risk if the
         process is killed. Defaults to 60 s with persistent storage and 15 s without.
-    :param user_idle_timeout: Seconds without events after which a user is forgotten; their next
+    :param user_idle_timeout: Seconds without events after which an entity is forgotten; its next
         event starts a new data session.
-    :param max_users: Most users tracked at once. Beyond it the least recently active user's batch is
-        sealed and the user forgotten.
-    :param max_buffered_bytes: RAM budget for events still being aggregated per user. Beyond it the
+    :param max_users: Most entities tracked at once. Beyond it the least recently active entity's batch is
+        sealed and the entity forgotten.
+    :param max_buffered_bytes: RAM budget for events still being aggregated per entity. Beyond it the
         oldest batches are sealed early (no data is dropped).
     :param max_pending_bytes: Budget for sealed batches waiting for upload (on disk when persistent,
         in RAM otherwise). Beyond it the oldest batches' events are dropped and replaced by a marker.

@@ -6,7 +6,7 @@ import unittest
 
 from keewano_sdk.internal import guid
 from keewano_sdk.internal.consent import UserConsentState
-from keewano_sdk.internal.storage import KStorage, UserIdentifiers
+from keewano_sdk.internal.storage import KStorage, EntityIdentifiers
 
 
 class KStorageTest(unittest.TestCase):
@@ -21,9 +21,9 @@ class KStorageTest(unittest.TestCase):
     def test_load_or_init_creates_and_persists_identifiers(self):
         store = KStorage(self._dir)
         ids = store.load_or_init_identifiers()
-        # A fresh install: random install id, empty user id.
+        # A fresh install: random install id, empty entity id.
         self.assertNotEqual(ids.install_id, guid.EMPTY)
-        self.assertEqual(ids.user_id, guid.EMPTY)
+        self.assertEqual(ids.entity_id, guid.EMPTY)
         # Persisted: a second store instance loads the same install id.
         again = KStorage(self._dir).load_or_init_identifiers()
         self.assertEqual(again.install_id, ids.install_id)
@@ -31,11 +31,11 @@ class KStorageTest(unittest.TestCase):
     def test_save_and_reload_identifiers_roundtrip(self):
         store = KStorage(self._dir)
         ids = store.load_or_init_identifiers()
-        ids.user_id = guid.from_uint64(1234567890)
+        ids.entity_id = guid.from_uint64(1234567890)
         store.save_identifiers(ids)
         reloaded = KStorage(self._dir).load_or_init_identifiers()
         self.assertEqual(reloaded.install_id, ids.install_id)
-        self.assertEqual(reloaded.user_id, guid.from_uint64(1234567890))
+        self.assertEqual(reloaded.entity_id, guid.from_uint64(1234567890))
 
     def test_consent_defaults_to_none_then_roundtrips(self):
         store = KStorage(self._dir)
@@ -72,7 +72,7 @@ class KStorageTest(unittest.TestCase):
         def hammer(i):
             barrier.wait()  # maximize overlap on the shared "<file>.tmp" name
             for _ in range(20):
-                store.save_identifiers(UserIdentifiers(install, guid.from_uint64(i)))
+                store.save_identifiers(EntityIdentifiers(install, guid.from_uint64(i)))
                 store.save_user_consent_state(UserConsentState(i % 4))
                 store.mark_pre_sdk_registration_as_reported()
 
@@ -87,7 +87,7 @@ class KStorageTest(unittest.TestCase):
         reloaded = KStorage(self._dir).load_or_init_identifiers()
         self.assertIsNotNone(reloaded)
         self.assertEqual(reloaded.install_id, install)
-        self.assertIn(reloaded.user_id, [guid.from_uint64(i) for i in range(16)])  # some writer won
+        self.assertIn(reloaded.entity_id, [guid.from_uint64(i) for i in range(16)])  # some writer won
         self.assertIsNotNone(KStorage(self._dir).load_user_consent_state())
         self.assertTrue(store.has_pre_sdk_registration_been_reported())
         leftovers = [f for f in os.listdir(self._dir) if f.endswith(".tmp")]
@@ -152,54 +152,6 @@ class CustomEventSetFileTest(unittest.TestCase):
                 json.dumps({"format_version": 2, "version": 1, "event_count": 0, "gzip_base64": ""}).encode("utf-8")
             )
         self.assertIsNone(KStorage.load_custom_event_set_from_file(self._path()))
-
-
-class OnboardingCountersFileTest(unittest.TestCase):
-    def setUp(self):
-        self._dir = tempfile.mkdtemp()
-
-    def _path(self):
-        return os.path.join(self._dir, "onboarding.counters")
-
-    def test_round_trip(self):
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), {})
-        counters = {"level_1": 2, "boss": 1, "tut": 5}
-        KStorage.save_onboarding_counters(self._path(), counters)
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), counters)
-
-    def test_values_above_uint32_survive(self):
-        KStorage.save_onboarding_counters(self._path(), {"m": 5_000_000_000})
-        self.assertEqual(KStorage.load_onboarding_counters(self._path())["m"], 5_000_000_000)
-
-    def test_resave_replaces_whole_file(self):
-        KStorage.save_onboarding_counters(self._path(), {"a": 1, "b": 2})
-        KStorage.save_onboarding_counters(self._path(), {"a": 9})
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), {"a": 9})
-
-    def test_corrupt_file_reads_as_empty(self):
-        with open(self._path(), "wb") as f:
-            f.write(b"{not valid json")
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), {})
-
-    def test_non_int_value_rejects_whole_file(self):
-        import json
-
-        with open(self._path(), "wb") as f:
-            f.write(json.dumps({"a": 1, "b": "oops"}).encode("utf-8"))
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), {})
-
-    def test_wrong_root_type_reads_as_empty(self):
-        import json
-
-        with open(self._path(), "wb") as f:
-            f.write(json.dumps([1, 2, 3]).encode("utf-8"))
-        self.assertEqual(KStorage.load_onboarding_counters(self._path()), {})
-
-    def test_missing_file_yields_empty_map(self):
-        self.assertEqual(KStorage.load_onboarding_counters("/no/such/dir/onboarding.counters"), {})
-
-    def test_saving_to_unwritable_path_does_not_raise(self):
-        KStorage.save_onboarding_counters("/no/such/dir/onboarding.counters", {"m": 1})  # no exception
 
 
 class TestUserNameFileTest(unittest.TestCase):

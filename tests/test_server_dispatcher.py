@@ -1,4 +1,4 @@
-"""Unit tests for KServerDispatcher: per-user aggregation and identity, memory caps, per-user ordered
+"""Unit tests for KServerDispatcher: per-entity aggregation and identity, memory caps, per-entity ordered
 upload, persistent work_dir_lease, and fork handling."""
 
 import os
@@ -32,7 +32,7 @@ U3 = guid.from_uint64(1003)
 
 
 class FakeNet:
-    """Thread-safe stand-in for KNetwork that records accepted batches and detects a user having two
+    """Thread-safe stand-in for KNetwork that records accepted batches and detects an entity having two
     uploads in flight at once."""
 
     def __init__(self, result=SendResult.ACCEPTED, delay=0.0):
@@ -46,9 +46,11 @@ class FakeNet:
         self.overlap = False
         self.ce_lookup = CustomEventLookup(has_mapping=True, need_to_register=False)
         self.registered = []
+        self.register_result = SendResult.ACCEPTED
+        self.throttle_wait_ms = None
 
     def send_batch(self, b, tester):
-        uid = str(b.user_id)
+        uid = str(b.entity_id)
         with self.lock:
             self.calls += 1
             if uid in self.inflight:
@@ -80,14 +82,14 @@ class FakeNet:
 
     def register_custom_events(self, version, event_count, gzip_data):
         self.registered.append(version)
-        return True
+        return self.register_result
 
     def close(self):
         pass
 
-    def for_user(self, user):
+    def for_entity(self, entity):
         with self.lock:
-            return [s for s in self.sent if s["uid"] == str(user)]
+            return [s for s in self.sent if s["uid"] == str(entity)]
 
 
 def make(net, work_root=None, **overrides):
@@ -97,8 +99,8 @@ def make(net, work_root=None, **overrides):
         sdk_version="1.0.0",
         work_root=work_root,
         flush_interval=60.0,
-        user_idle_timeout=600.0,
-        max_users=1000,
+        entity_idle_timeout=600.0,
+        max_entities=1000,
         max_buffered_bytes=16 * 1024 * 1024,
         max_pending_bytes=16 * 1024 * 1024,
         network=net,
@@ -131,8 +133,8 @@ def event_ids(body):
     return out
 
 
-def click(d, user, name="b"):
-    d.add_event_str(user, KEvents.BUTTON_CLICK, name)
+def click(d, entity, name="b"):
+    d.add_event_str(entity, KEvents.BUTTON_CLICK, name)
 
 
 class _Base(unittest.TestCase):
@@ -161,11 +163,11 @@ class AggregationAndIdentityTest(_Base):
         click(d, U1)
         d.flush()
         self.assertTrue(wait_until(lambda: len(net.sent) == 2))
-        b1, b2 = net.for_user(U1)[0], net.for_user(U2)[0]
-        # One batch per user, not one per event.
+        b1, b2 = net.for_entity(U1)[0], net.for_entity(U2)[0]
+        # One batch per entity, not one per event.
         self.assertEqual(len(event_ids(b1["body"])), 6)
         self.assertEqual(len(event_ids(b2["body"])), 5)
-        # install id == user id; each user starts at batch 0 in a data session of its own.
+        # install id == entity id; each entity starts at batch 0 in a data session of its own.
         self.assertEqual(b1["install"], str(U1))
         self.assertEqual(b2["install"], str(U2))
         self.assertEqual((b1["num"], b2["num"]), (0, 0))
@@ -191,19 +193,19 @@ class AggregationAndIdentityTest(_Base):
         click(d, U2)
         d.flush(U2)
         self.assertTrue(wait_until(lambda: len(net.sent) == 4))
-        u1 = sorted(net.for_user(U1), key=lambda s: s["num"])
+        u1 = sorted(net.for_entity(U1), key=lambda s: s["num"])
         self.assertEqual([s["num"] for s in u1], [0, 1, 2])
         self.assertEqual(len({s["ds"] for s in u1}), 1)
-        self.assertEqual(net.for_user(U2)[0]["num"], 0)
+        self.assertEqual(net.for_entity(U2)[0]["num"], 0)
 
     def test_seal_allocates_nothing_until_the_users_next_event(self):
         net = FakeNet()
         d = self.make(net)
         click(d, U1)
         d.flush(U1)
-        self.assertIsNone(d._users[U1].batch)  # nothing collecting, nothing allocated
+        self.assertIsNone(d._entities[U1].batch)  # nothing collecting, nothing allocated
         click(d, U1)
-        self.assertIsNotNone(d._users[U1].batch)
+        self.assertIsNotNone(d._entities[U1].batch)
         d.flush(U1)
         self.assertTrue(wait_until(lambda: len(net.sent) == 2))
         first, second = sorted(net.sent, key=lambda b: b["num"])
@@ -212,10 +214,10 @@ class AggregationAndIdentityTest(_Base):
 
     def test_idle_user_is_forgotten_and_returns_with_a_new_data_session(self):
         net = FakeNet()
-        d = self.make(net, user_idle_timeout=0.2)
+        d = self.make(net, entity_idle_timeout=0.2)
         click(d, U1)
         self.assertTrue(wait_until(lambda: len(net.sent) == 1, timeout=3))  # idle eviction sealed it
-        self.assertEqual(d.stats()["users"], 0)
+        self.assertEqual(d.stats()["entities"], 0)
         click(d, U1)
         d.flush()
         self.assertTrue(wait_until(lambda: len(net.sent) == 2))
@@ -223,16 +225,16 @@ class AggregationAndIdentityTest(_Base):
         self.assertNotEqual(first["ds"], second["ds"])
         self.assertEqual(second["num"], 0)
 
-    def test_max_users_evicts_least_recently_active(self):
+    def test_max_entities_evicts_least_recently_active(self):
         net = FakeNet()
-        d = self.make(net, max_users=2)
+        d = self.make(net, max_entities=2)
         click(d, U1)
         click(d, U2)
         click(d, U1)  # U2 is now the least recently active
         click(d, U3)
         self.assertTrue(wait_until(lambda: len(net.sent) == 1))
         self.assertEqual(net.sent[0]["uid"], str(U2))
-        self.assertEqual(d.stats()["users"], 2)
+        self.assertEqual(d.stats()["entities"], 2)
 
     def test_buffer_memory_cap_seals_oldest_first(self):
         net = FakeNet()
@@ -274,7 +276,7 @@ class AggregationAndIdentityTest(_Base):
 
 
 class ChunkedSealingTest(_Base):
-    """Loops that seal many users do it _SEAL_CHUNK at a time, releasing the lock in between, so a
+    """Loops that seal many entities do it _SEAL_CHUNK at a time, releasing the lock in between, so a
     reporting thread never waits behind a mass seal. Chunk size patched to 2 to make it observable."""
 
     def setUp(self):
@@ -299,8 +301,8 @@ class ChunkedSealingTest(_Base):
     def test_maintenance_seals_every_aged_user_across_several_lock_holds(self):
         net = FakeNet()
         d = self.make(net, flush_interval=3600.0)
-        users = [guid.from_uint64(30_000 + i) for i in range(7)]
-        for u in users:
+        entities = [guid.from_uint64(30_000 + i) for i in range(7)]
+        for u in entities:
             click(d, u)
         calls = self._count_lock_holds(d)
         d._flush_interval = 0.0  # everything is now old enough
@@ -340,15 +342,15 @@ class UploadTest(_Base):
     def test_each_users_batches_upload_in_order(self):
         net = FakeNet(delay=0.005)
         d = self.make(net)
-        users = [guid.from_uint64(5000 + i) for i in range(6)]
+        entities = [guid.from_uint64(5000 + i) for i in range(6)]
         for _ in range(4):
-            for u in users:
+            for u in entities:
                 click(d, u)
             d.flush()
         self.assertTrue(wait_until(lambda: len(net.sent) == 24, timeout=10))
-        self.assertFalse(net.overlap, "two batches of one user were in flight at once")
-        for u in users:
-            self.assertEqual([s["num"] for s in net.for_user(u)], [0, 1, 2, 3])
+        self.assertFalse(net.overlap, "two batches of one entity were in flight at once")
+        for u in entities:
+            self.assertEqual([s["num"] for s in net.for_entity(u)], [0, 1, 2, 3])
 
     def test_refused_batch_holds_back_only_its_own_user(self):
         sd_mod._REJECTED_RETRY_S, saved = 0.05, sd_mod._REJECTED_RETRY_S
@@ -365,7 +367,7 @@ class UploadTest(_Base):
         d.flush(U1)
         click(d, U2)
         d.flush(U2)
-        self.assertTrue(wait_until(lambda: len(net.for_user(U2)) == 1))
+        self.assertTrue(wait_until(lambda: len(net.for_entity(U2)) == 1))
         # Past the attempt budget U1's head batch becomes a drop marker; then U1's queue moves on.
         # Wait for the marker itself, not a call count: a call is counted before FakeNet reads its
         # result, so clearing the refusal on a count can let the real batch through mid-attempt.
@@ -374,10 +376,78 @@ class UploadTest(_Base):
         # ...and only after the whole attempt budget was refused (calls also counts U2's one upload).
         self.assertGreaterEqual(net.calls - 1, MAX_BATCH_ATTEMPTS)
         net.results_by_user.clear()
-        self.assertTrue(wait_until(lambda: len(net.for_user(U1)) == 2, timeout=5))
-        head, nxt = sorted(net.for_user(U1), key=lambda s: s["num"])
+        self.assertTrue(wait_until(lambda: len(net.for_entity(U1)) == 2, timeout=5))
+        head, nxt = sorted(net.for_entity(U1), key=lambda s: s["num"])
         self.assertEqual(event_ids(head["body"]), [KEvents.BATCH_DROPPED])
         self.assertEqual(event_ids(nxt["body"]), [KEvents.BUTTON_CLICK])
+
+    def test_throttle_holds_every_user_for_retry_after_without_counting_attempts(self):
+        net = FakeNet(result=SendResult.THROTTLED)
+        net.throttle_wait_ms = 60_000
+        d = self.make(net)
+        click(d, U1)
+        click(d, U2)
+        d.flush()
+        self.assertTrue(wait_until(lambda: d._throttled_until > time.monotonic()))
+        self.assertEqual(net.calls, 1)  # the other entity's batch waits too: the limit is shared
+        self.assertTrue(59 < d._throttled_until - time.monotonic() <= 60)
+        with d._lock:
+            self.assertEqual([r.attempts for r in d._pending.values()], [0, 0])
+
+        net.result = SendResult.ACCEPTED
+        _resume_uploads(d)
+        self.assertTrue(wait_until(lambda: len(net.sent) == 2))
+
+    def test_throttle_without_retry_after_backs_off_like_an_outage(self):
+        net = FakeNet(result=SendResult.THROTTLED)  # throttle_wait_ms None: no usable header
+        d = self.make(net)
+        click(d, U1)
+        d.flush()
+        self.assertTrue(wait_until(lambda: d._throttled_until > time.monotonic()))
+        remaining_s = d._throttled_until - time.monotonic()
+        self.assertTrue(sd_mod._UNREACHABLE_BACKOFF_S - 1 < remaining_s <= sd_mod._UNREACHABLE_BACKOFF_S)
+
+    def test_drain_waits_out_a_throttle_that_ends_before_the_deadline(self):
+        net = FakeNet(result=SendResult.THROTTLED)
+        net.throttle_wait_ms = 500
+        d = self.make(net)
+        click(d, U1)
+        d.flush()
+        self.assertTrue(wait_until(lambda: d._throttled_until > time.monotonic()))
+        throttled_until = d._throttled_until
+        net.result = SendResult.ACCEPTED
+        self.assertEqual(d.shutdown(5), 0)
+        self.assertGreaterEqual(time.monotonic(), throttled_until)  # nothing was sent into the throttle
+        self.assertEqual((net.calls, len(net.sent)), (2, 1))
+
+    def test_drain_retries_a_batch_throttled_during_the_drain(self):
+        net = FakeNet(result=SendResult.THROTTLED)
+        net.throttle_wait_ms = 300
+        send_batch = net.send_batch
+
+        def throttle_once(b, tester):
+            result = send_batch(b, tester)
+            net.result = SendResult.ACCEPTED
+            return result
+
+        net.send_batch = throttle_once
+        d = self.make(net)
+        click(d, U1)
+        self.assertEqual(d.shutdown(5), 0)
+        self.assertEqual((net.calls, len(net.sent)), (2, 1))
+
+    def test_drain_gives_up_at_once_on_a_throttle_past_the_deadline(self):
+        net = FakeNet(result=SendResult.THROTTLED)
+        net.throttle_wait_ms = 60_000
+        d = self.make(net)
+        click(d, U1)
+        d.flush()
+        self.assertTrue(wait_until(lambda: d._throttled_until > time.monotonic()))
+        started = time.monotonic()
+        with self.assertLogs("keewano_sdk", level="WARNING"):
+            self.assertEqual(d.shutdown(5), 1)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(net.calls, 1)  # the drain did not send into the throttle
 
     def test_unreachable_keeps_batches_and_ephemeral_shutdown_reports_loss(self):
         net = FakeNet(result=SendResult.UNREACHABLE)
@@ -440,15 +510,15 @@ class ConcurrencyInvariantTest(_Base):
             net,
             work_root=work_root,
             flush_interval=0.05,
-            max_users=50,
+            max_entities=50,
             max_buffered_bytes=4096,
         )
-        users = [guid.from_uint64(20_000 + i) for i in range(200)]
+        entities = [guid.from_uint64(20_000 + i) for i in range(200)]
         per_thread = 800
 
         def worker(t):
             for i in range(per_thread):
-                click(d, users[(t * 7919 + i * 31) % len(users)], f"{t}:{i}")
+                click(d, entities[(t * 7919 + i * 31) % len(entities)], f"{t}:{i}")
 
         threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
         for t in threads:
@@ -470,8 +540,8 @@ class ConcurrencyInvariantTest(_Base):
         # ... and within every data session the batch numbers are 0..n-1, uploaded in order.
         for nums in sessions.values():
             self.assertEqual(nums, list(range(len(nums))))
-        # LRU eviction happened, so some users had more than one data session.
-        self.assertGreater(len(sessions), len(users))
+        # LRU eviction happened, so some entities had more than one data session.
+        self.assertGreater(len(sessions), len(entities))
 
     def test_ephemeral(self):
         self._run()
@@ -524,7 +594,7 @@ class PersistentStorageTest(_Base):
         ((name, path),) = work_dir_lease.list_files(os.path.join(root, "worker-0"), ".kwub")
         b = KBatch(guid.EMPTY, guid.EMPTY, guid.EMPTY)
         self.assertGreater(serializer.load_from_file(path, b), 0)
-        self.assertEqual(b.user_id, U1)
+        self.assertEqual(b.entity_id, U1)
         self.assertEqual(b.batch_num, 0)
         self.assertEqual(event_ids(b.data.to_bytes()), [KEvents.BUTTON_CLICK])
 
@@ -615,13 +685,13 @@ class PersistentStorageTest(_Base):
         self.assertFalse(d.persistent)
 
 
-def _leftover_batch(directory, seq, user, ce_version=0, text="left-over"):
-    """Writes a sealed one-event batch file for ``user`` into ``directory``, as a previous run would."""
+def _leftover_batch(directory, seq, entity, ce_version=0, text="left-over"):
+    """Writes a sealed one-event batch file for ``entity`` into ``directory``, as a previous run would."""
     os.makedirs(directory, exist_ok=True)
-    b = KBatch(user, user, guid.new_guid())
+    b = KBatch(entity, entity, guid.new_guid())
     b.custom_events_version = ce_version
     encoding.event_str(b.data, int(time.time()), KEvents.BUTTON_CLICK, text)
-    path = os.path.join(directory, sd_mod._batch_file_name(seq, user))
+    path = os.path.join(directory, sd_mod._batch_file_name(seq, entity))
     serializer.save_to_file(b, path)
     return path
 
@@ -632,9 +702,10 @@ def _load(path):
 
 
 def _resume_uploads(d):
-    """Ends an unreachable back-off now, so a test does not wait out _UNREACHABLE_BACKOFF_S."""
+    """Ends an unreachable back-off or a throttle now, so a test does not wait it out."""
     with d._cond:
         d._backoff_until = 0.0
+        d._throttled_until = 0.0
         d._cond.notify_all()
 
 
@@ -643,12 +714,13 @@ class PendingCapTest(_Base):
         root = os.path.join(self.tmp, "server")
         net = FakeNet(result=SendResult.UNREACHABLE)
         cap = 3 * (sd_mod._RECORD_OVERHEAD + 700)
-        with self.assertLogs("keewano_sdk", level="ERROR"):
+        with self.assertLogs("keewano_sdk", level="ERROR") as logs:
             d = self.make(net, work_root=root, max_pending_bytes=cap)
             for i in range(5):
                 click(d, guid.from_uint64(8100 + i), "p" * 500)
                 d.flush()
-            self.assertTrue(wait_until(lambda: any(r.is_marker for r in list(d._pending.values()))))
+            # The error is logged after the last marker is written, so a marker alone is not enough.
+            self.assertTrue(wait_until(lambda: logs.records))
         self.assertTrue(wait_until(lambda: d.stats()["pending_bytes"] <= cap))
         with d._lock:
             markers = [r for r in d._pending.values() if r.is_marker]
@@ -657,7 +729,7 @@ class PendingCapTest(_Base):
             self.assertIsNone(rec.batch)  # still on disk, not moved to RAM
             b = _load(rec.filename)
             self.assertEqual(event_ids(b.data.to_bytes()), [KEvents.BATCH_DROPPED])
-            self.assertEqual((b.user_id, b.batch_num, b.custom_events_version), (rec.user_id, 0, 0))
+            self.assertEqual((b.entity_id, b.batch_num, b.custom_events_version), (rec.entity_id, 0, 0))
             self.assertEqual(rec.size, os.path.getsize(rec.filename))
 
     def test_markers_are_discarded_when_even_markers_do_not_fit(self):
@@ -698,6 +770,33 @@ class UploadEdgeCaseTest(_Base):
         _resume_uploads(d)
         self.assertTrue(wait_until(lambda: len(net.sent) == 1))
         self.assertEqual(net.sent[0]["ce"], 78)
+
+    def _assert_custom_event_throttle_holds_uploads(self, net, ce_version):
+        net.throttle_wait_ms = 60_000
+        d = self.make(net, custom_event_set=CustomEventSet(version=ce_version, event_count=1, gzip_data=b"\x1f\x8b"))
+        d.add_event_uint(U1, 2500, 5)
+        d.flush()
+        self.assertTrue(wait_until(lambda: d._throttled_until > time.monotonic()))
+        self.assertTrue(59 < d._throttled_until - time.monotonic() <= 60)
+        self.assertEqual(net.calls, 0)
+        with d._lock:
+            self.assertEqual([r.attempts for r in d._pending.values()], [0])
+        net.ce_lookup = CustomEventLookup(has_mapping=True, need_to_register=False)
+        _resume_uploads(d)
+        self.assertTrue(wait_until(lambda: len(net.sent) == 1))
+
+    def test_throttled_custom_event_lookup_holds_every_user_for_retry_after(self):
+        net = FakeNet()
+        net.ce_lookup = CustomEventLookup(has_mapping=False, need_to_register=False, is_throttled=True)
+        self._assert_custom_event_throttle_holds_uploads(net, 79)
+        self.assertEqual(net.registered, [])
+
+    def test_throttled_custom_event_registration_holds_every_user_for_retry_after(self):
+        net = FakeNet()
+        net.ce_lookup = CustomEventLookup(has_mapping=False, need_to_register=True)
+        net.register_result = SendResult.THROTTLED
+        self._assert_custom_event_throttle_holds_uploads(net, 80)
+        self.assertEqual(net.registered, [80])
 
     def test_custom_event_version_without_definitions_is_refused_then_dropped(self):
         sd_mod._REJECTED_RETRY_S, saved = 0.01, sd_mod._REJECTED_RETRY_S
@@ -761,8 +860,8 @@ class TakeOverTest(_Base):
         dead = os.path.join(root, "worker-9")
         os.rename(staging, dead)
 
-        self.assertTrue(wait_until(lambda: len(net.for_user(U2)) == 2))
-        bodies = [s["body"] for s in net.for_user(U2)]
+        self.assertTrue(wait_until(lambda: len(net.for_entity(U2)) == 2))
+        bodies = [s["body"] for s in net.for_entity(U2)]
         self.assertIn(b"stranded-a", bodies[0])  # the dead worker's order is kept
         self.assertIn(b"stranded-b", bodies[1])
         self.assertIn(81, net.registered)  # registered from the map file moved into our directory
@@ -813,7 +912,7 @@ class ClientParityTest(unittest.TestCase):
                         app_secret="t",
                         initial_consent=UserConsentState.NOT_REQUIRED,
                         install_id=U1,
-                        initial_user_id=U1,
+                        initial_entity_id=U1,
                         data_session_id=guid.new_guid(),
                         sdk_version="1",
                     )
@@ -825,7 +924,7 @@ class ClientParityTest(unittest.TestCase):
                     server = make(FakeNet())
                     try:
                         getattr(server, method)(U1, *args)
-                        actual = server._users[U1].batch.data.to_bytes()
+                        actual = server._entities[U1].batch.data.to_bytes()
                     finally:
                         server.shutdown(0)
                     self.assertGreaterEqual(len(expected), 6)  # at least the event header: not vacuous
@@ -868,7 +967,7 @@ class OnDiskMarkerRewriteTest(_Base):
         self.assertTrue(rec.is_marker)
         self.assertEqual(size, rec.batch.data.length)
         self.assertEqual(event_ids(rec.batch.data.to_bytes()), [KEvents.BATCH_DROPPED])
-        self.assertEqual((rec.batch.user_id, rec.batch.batch_num), (U1, 0))  # identity kept
+        self.assertEqual((rec.batch.entity_id, rec.batch.batch_num), (U1, 0))  # identity kept
 
     def test_rewrite_and_removal_both_fail_so_nothing_changes(self):
         d, rec, path, original = self._disk_record()
@@ -912,8 +1011,8 @@ class DropMarkerTest(unittest.TestCase):
             sdk_version="1",
             work_root=None,
             flush_interval=1,
-            user_idle_timeout=1,
-            max_users=1,
+            entity_idle_timeout=1,
+            max_entities=1,
             max_buffered_bytes=1,
             max_pending_bytes=1,
             network=FakeNet(),
@@ -921,7 +1020,7 @@ class DropMarkerTest(unittest.TestCase):
         rec = sd_mod._Pending(0, U1, rec_batch.data.length, rec_batch, None)
         d._make_marker(rec)
         self.assertTrue(rec.is_marker)
-        self.assertEqual((rec_batch.batch_num, rec_batch.user_id, rec_batch.custom_events_version), (3, U1, 0))
+        self.assertEqual((rec_batch.batch_num, rec_batch.entity_id, rec_batch.custom_events_version), (3, U1, 0))
         body = rec_batch.data.to_bytes()
         self.assertEqual(
             struct.unpack_from("<IHI", body, 0), (123, KEvents.BATCH_DROPPED, KBatchDropReason.TOO_MANY_UNSENT_EVENTS)
@@ -942,7 +1041,7 @@ class ForkTest(_Base):
                 os.close(r)
                 d.after_fork_in_child()  # what the facade's os.register_at_fork hook does
                 st = d.stats()
-                clean = st["users"] == 0 and st["buffered_bytes"] == 0
+                clean = st["entities"] == 0 and st["buffered_bytes"] == 0
                 click(d, U2, "child")
                 remaining = d.shutdown(5)
                 sent = [(s["uid"], s["body"]) for s in net.sent]

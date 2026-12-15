@@ -1,5 +1,7 @@
 """Tests for the public KeewanoCodegen reporting bridge (id-range guard + typed dispatch)."""
 
+import importlib.util
+import os
 import struct
 import tempfile
 import unittest
@@ -29,6 +31,17 @@ def _string(body, off):
     return body[off : off + length].decode("utf-8"), off + length
 
 
+def _load_generated_sample():
+    """Loads the codegen's real output, ``sample/keewano_custom_events.py``."""
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sample", "keewano_custom_events.py"
+    )
+    spec = importlib.util.spec_from_file_location("keewano_custom_events_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class KeewanoCodegenTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.mkdtemp()
@@ -38,7 +51,7 @@ class KeewanoCodegenTest(unittest.TestCase):
             app_secret="tok",
             initial_consent=UserConsentState.NOT_REQUIRED,
             install_id=guid.new_guid(),
-            initial_user_id=guid.EMPTY,
+            initial_entity_id=guid.EMPTY,
             data_session_id=guid.new_guid(),
             sdk_version="1.0.0",
         )
@@ -108,9 +121,35 @@ class KeewanoCodegenTest(unittest.TestCase):
             KeewanoCodegen.report_custom_event_int(2500, 1.5)  # would raise at the wire writer
         self.assertEqual(self._body(), b"")  # nothing written for any of them
 
-    def test_float_nan_is_dropped_but_negative_allowed(self):
-        with self.assertLogs("keewano_sdk", level="ERROR"):
-            KeewanoCodegen.report_custom_event_float(2500, float("nan"))
+    def test_int_at_int32_bounds_is_written(self):
+        KeewanoCodegen.report_custom_event_int(2500, sdkmod.MIN_INT32)
+        KeewanoCodegen.report_custom_event_int(2500, sdkmod.MAX_INT32)
+        body = self._body()
+        _ts, _eid, off = _hdr(body, 0)
+        _ts, _eid, second = _hdr(body, off + 4)
+        self.assertEqual(
+            struct.unpack_from("<i", body, off) + struct.unpack_from("<i", body, second), (-(2**31), 2**31 - 1)
+        )
+
+    def test_generated_int_wrapper_writes_int32(self):
+        _load_generated_sample().report_score_delta(-5)
+        _ts, eid, off = _hdr(self._body(), 0)
+        self.assertEqual((eid, self._body()[off:]), (2502, b"\xfb\xff\xff\xff"))
+
+    def test_generated_float_wrapper_writes_float32(self):
+        _load_generated_sample().report_difficulty_multiplier(1.25)
+        _ts, eid, off = _hdr(self._body(), 0)
+        self.assertEqual((eid, self._body()[off:]), (2503, b"\x00\x00\xa0\x3f"))
+
+    def test_float_at_float32_max_is_written(self):
+        KeewanoCodegen.report_custom_event_float(2500, 3.4028234663852886e38)
+        _ts, _eid, off = _hdr(self._body(), 0)
+        self.assertEqual(self._body()[off:], b"\xff\xff\x7f\x7f")
+
+    def test_float_non_finite_is_dropped_but_negative_allowed(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertLogs("keewano_sdk", level="ERROR"):
+                KeewanoCodegen.report_custom_event_float(2500, bad)
         self.assertEqual(self._body(), b"")
         KeewanoCodegen.report_custom_event_float(2500, -2.5)  # finite negative is fine
         _ts, eid, off = _hdr(self._body(), 0)

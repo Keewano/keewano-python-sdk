@@ -28,6 +28,9 @@ htmlcov/
 .vscode/
 .DS_Store
 
+# Local scratch files (mocks, intermediate output, throwaway scripts)
+.scratch/
+
 # CI scratch (pip cache and scanner work dirs, written inside the project dir)
 .cache/
 .sonar/

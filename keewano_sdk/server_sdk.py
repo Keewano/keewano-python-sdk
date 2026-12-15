@@ -1,17 +1,17 @@
-"""Server-side entry point: one process reporting Keewano events on behalf of many end users.
+"""Server-side entry point: one process reporting Keewano events on behalf of many entities.
 
 Use this instead of the client API (``keewano_sdk.initialize`` / ``keewano_sdk.report_*``) in a backend
 service — a game server, a purchase-validation webhook, a Celery task — where each event belongs to
-whichever user the request is about. Every reporting function takes that user's id as its first
-argument::
+whichever entity the request is about. Every reporting function takes that entity's id as its first
+argument, ``entity_id``::
 
     from keewano_sdk import server_sdk as keewano, KeewanoServerConfig, Item
 
     keewano.initialize(KeewanoServerConfig(api_key="YOUR_KEEWANO_API_KEY"))
-    keewano.report_in_app_purchase(user_id, "gems_100", price_usd_cents=499)
-    keewano.report_in_app_purchase_items_granted(user_id, "gems_100", [Item("gems", 100)])
+    keewano.report_in_app_purchase(entity_id, "gems_100", price_usd_cents=499)
+    keewano.report_in_app_purchase_items_granted(entity_id, "gems_100", [Item("gems", 100)])
 
-Events are aggregated per user and uploaded in the background; see ``docs/server-side.md``. Like the
+Events are aggregated per entity and uploaded in the background; see ``docs/server-side.md``. Like the
 client API, :func:`initialize` never raises and every reporting call is safe from any thread and a
 silent no-op (with a warning) before initialization. Forked worker processes (gunicorn, Celery,
 ``multiprocessing``) get a clean engine of their own automatically.
@@ -24,19 +24,19 @@ import logging
 import math
 import os
 import threading
-import uuid
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence
 
 from . import __version__
 from .ad_type import AdType
-from .config import KeewanoServerConfig
+from .config import EntityId, KeewanoServerConfig
 from .item import Item
-from .internal import guid, paths
+from .internal import paths
 from .internal.guid import KGuid
 from .internal.server_dispatcher import KServerDispatcher
 from .sdk import (
     MAX_ERROR_LENGTH,
     _ab_group,
+    _entity_id,
     _items,
     _name,
     _revenue,
@@ -44,10 +44,6 @@ from .sdk import (
 )
 
 _log = logging.getLogger("keewano_sdk")
-
-#: An end user's id, as every server-side call takes it: a positive 64-bit ``int``, a GUID/UUID
-#: ``str``, or a :class:`uuid.UUID`.
-UserId = Union[int, str, uuid.UUID]
 
 _init_lock = threading.Lock()
 _dispatcher: Optional[KServerDispatcher] = None
@@ -83,8 +79,8 @@ def initialize(config: KeewanoServerConfig) -> None:
                 sdk_version=__version__,
                 work_root=work_root,
                 flush_interval=_positive(config.flush_interval, 60.0 if persistent else 15.0, "flush_interval"),
-                user_idle_timeout=_positive(config.user_idle_timeout, 30 * 60.0, "user_idle_timeout"),
-                max_users=int(_positive(config.max_users, 10_000, "max_users", integer=True)),
+                entity_idle_timeout=_positive(config.user_idle_timeout, 30 * 60.0, "user_idle_timeout"),
+                max_entities=int(_positive(config.max_users, 10_000, "max_users", integer=True)),
                 max_buffered_bytes=int(
                     _positive(config.max_buffered_bytes, 16 * _MIB, "max_buffered_bytes", integer=True)
                 ),
@@ -137,7 +133,7 @@ def _optional_name(value: Optional[str], param: str) -> Optional[str]:
 
 
 def shutdown(timeout: Optional[float] = None) -> None:
-    """Seals every user's buffered events, spends up to ``timeout`` seconds (default:
+    """Seals every entity's buffered events, spends up to ``timeout`` seconds (default:
     :attr:`KeewanoServerConfig.shutdown_timeout`) uploading what is queued, then stops. Registered with
     ``atexit`` automatically; call it yourself where the process is torn down without running
     ``atexit`` (e.g. Celery's ``worker_process_shutdown`` signal — see ``docs/server-side.md``)."""
@@ -154,20 +150,20 @@ def shutdown(timeout: Optional[float] = None) -> None:
         atexit.unregister(shutdown)
 
 
-def flush(user_id: Optional[UserId] = None) -> None:
-    """Seals the batch of ``user_id`` (or of every user when omitted) and starts uploading it now,
+def flush(entity_id: Optional[EntityId] = None) -> None:
+    """Seals the batch of ``entity_id`` (or of every entity when omitted) and starts uploading it now,
     instead of waiting for :attr:`KeewanoServerConfig.flush_interval`. Asynchronous. The background
     threads start on the first event or flush, so calling this right after :func:`initialize` is also
     how a process starts uploading batches a previous run left on disk."""
     d = _dispatcher
     if d is None:
         return
-    if user_id is None:
+    if entity_id is None:
         d.flush()
         return
-    uid = _user(user_id, "flush")
-    if uid is not None:
-        d.flush(uid)
+    entity = _entity_id(entity_id, "flush", "flush ignored")
+    if entity is not None:
+        d.flush(entity)
 
 
 def is_initialized() -> bool:
@@ -190,49 +186,20 @@ if hasattr(os, "register_at_fork"):
 
 
 # --------------------------------------------------------------------------------------------
-# User identity
+# Entity identity
 # --------------------------------------------------------------------------------------------
 
 
-def _user(user_id: UserId, caller: str) -> Optional[KGuid]:
-    """Parses a user id: a positive 64-bit ``int``, a GUID/UUID ``str``, or a :class:`uuid.UUID`. The
-    same mapping as the client's ``set_user_id``, so a user reported from both sides is one user."""
-    if isinstance(user_id, bool):
-        g = None
-    elif isinstance(user_id, int):
-        if not 0 < user_id <= 0xFFFFFFFFFFFFFFFF:
-            _log.error("%s: user_id %s is not a positive 64-bit integer; event dropped.", caller, user_id)
-            return None
-        g = guid.from_uint64(user_id)
-    elif isinstance(user_id, uuid.UUID):
-        g = guid.from_string(str(user_id))
-    elif isinstance(user_id, str):
-        try:
-            g = guid.from_string(user_id.strip())
-        except ValueError:
-            _log.error("%s: user_id '%s' is not a valid GUID string; event dropped.", caller, user_id)
-            return None
-    else:
-        g = None
-    if g is None:
-        _log.error("%s: user_id must be an int, a GUID str or a uuid.UUID, got %s.", caller, type(user_id).__name__)
-        return None
-    if g == guid.EMPTY:
-        _log.error("%s: user_id must not be the empty GUID; event dropped.", caller)
-        return None
-    return g
-
-
-def _with_user_dispatcher(caller: str, user_id: UserId, fn) -> None:
+def _with_entity_dispatcher(caller: str, entity_id: EntityId, fn) -> None:
     """Common path of every report call (the server counterpart of ``sdk._with_dispatcher``): SDK
-    initialized → valid user → ``fn(dispatcher, user)`` validates the payload and reports it."""
+    initialized → valid entity → ``fn(dispatcher, entity)`` validates the payload and reports it."""
     d = _dispatcher
     if d is None:
         _log.warning("Server SDK not initialized; event dropped. Call keewano_sdk.server_sdk.initialize() first.")
         return
-    uid = _user(user_id, caller)
-    if uid is not None:
-        fn(d, uid)
+    entity = _entity_id(entity_id, caller, "event dropped")
+    if entity is not None:
+        fn(d, entity)
 
 
 # --------------------------------------------------------------------------------------------
@@ -241,16 +208,16 @@ def _with_user_dispatcher(caller: str, user_id: UserId, fn) -> None:
 
 
 def report_in_app_purchase(
-    user_id: UserId,
+    entity_id: EntityId,
     product_name: str,
     price_usd_cents: Optional[int] = None,
     localized_price: Optional[float] = None,
     currency_code: Optional[str] = None,
 ) -> None:
-    """Reports a validated in-app purchase by ``user_id``. Provide either ``price_usd_cents`` or both
+    """Reports a validated in-app purchase by ``entity_id``. Provide either ``price_usd_cents`` or both
     ``localized_price`` and ``currency_code`` (ISO 4217)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         args = _revenue(
             product_name,
             "product_name",
@@ -264,54 +231,54 @@ def report_in_app_purchase(
         if args is None:
             return
         if len(args) == 2:
-            d.report_in_app_purchase_usd(uid, *args)
+            d.report_in_app_purchase_usd(entity, *args)
         else:
-            d.report_in_app_purchase_local(uid, *args)
+            d.report_in_app_purchase_local(entity, *args)
 
-    _with_user_dispatcher("report_in_app_purchase", user_id, _do)
+    _with_entity_dispatcher("report_in_app_purchase", entity_id, _do)
 
 
 def report_in_app_purchase_items_granted(
-    user_id: UserId, product_name: str, items: Optional[Sequence[Item]] = None
+    entity_id: EntityId, product_name: str, items: Optional[Sequence[Item]] = None
 ) -> None:
-    """Reports virtual items granted to ``user_id`` from a validated in-app purchase."""
+    """Reports virtual items granted to ``entity_id`` from a validated in-app purchase."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         product = _name(product_name, "product_name", "report_in_app_purchase_items_granted")
         granted = _items(items, "items", "report_in_app_purchase_items_granted")
         if product is None or granted is None:
             return
-        d.report_in_app_purchase_items_granted(uid, product, granted)
+        d.report_in_app_purchase_items_granted(entity, product, granted)
 
-    _with_user_dispatcher("report_in_app_purchase_items_granted", user_id, _do)
+    _with_entity_dispatcher("report_in_app_purchase_items_granted", entity_id, _do)
 
 
-def report_ad_offered(user_id: UserId, placement: str, ad_type: AdType) -> None:
-    """Reports that an ad opportunity was offered to ``user_id``."""
+def report_ad_offered(entity_id: EntityId, placement: str, ad_type: AdType) -> None:
+    """Reports that an ad opportunity was offered to ``entity_id``."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         where = _name(placement, "placement", "report_ad_offered")
         if where is None:
             return
         if not isinstance(ad_type, AdType):
             _log.error("report_ad_offered: 'ad_type' must be an AdType, got %s; event dropped.", type(ad_type).__name__)
             return
-        d.report_ad_offered(uid, where, int(ad_type))
+        d.report_ad_offered(entity, where, int(ad_type))
 
-    _with_user_dispatcher("report_ad_offered", user_id, _do)
+    _with_entity_dispatcher("report_ad_offered", entity_id, _do)
 
 
 def report_ad_revenue(
-    user_id: UserId,
+    entity_id: EntityId,
     placement: str,
     revenue_usd_cents: Optional[int] = None,
     localized_revenue: Optional[float] = None,
     currency_code: Optional[str] = None,
 ) -> None:
-    """Reports ad revenue earned from ``user_id``. Provide either ``revenue_usd_cents`` or both
+    """Reports ad revenue earned from ``entity_id``. Provide either ``revenue_usd_cents`` or both
     ``localized_revenue`` and ``currency_code`` (ISO 4217)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         args = _revenue(
             placement,
             "placement",
@@ -325,37 +292,37 @@ def report_ad_revenue(
         if args is None:
             return
         if len(args) == 2:
-            d.report_ad_revenue_usd(uid, *args)
+            d.report_ad_revenue_usd(entity, *args)
         else:
-            d.report_ad_revenue_local(uid, *args)
+            d.report_ad_revenue_local(entity, *args)
 
-    _with_user_dispatcher("report_ad_revenue", user_id, _do)
+    _with_entity_dispatcher("report_ad_revenue", entity_id, _do)
 
 
-def report_ad_items_granted(user_id: UserId, placement: str, items: Optional[Sequence[Item]] = None) -> None:
-    """Reports virtual items granted to ``user_id`` for watching an ad."""
+def report_ad_items_granted(entity_id: EntityId, placement: str, items: Optional[Sequence[Item]] = None) -> None:
+    """Reports virtual items granted to ``entity_id`` for watching an ad."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         where = _name(placement, "placement", "report_ad_items_granted")
         granted = _items(items, "items", "report_ad_items_granted")
         if where is None or granted is None:
             return
-        d.report_ad_items_granted(uid, where, granted)
+        d.report_ad_items_granted(entity, where, granted)
 
-    _with_user_dispatcher("report_ad_items_granted", user_id, _do)
+    _with_entity_dispatcher("report_ad_items_granted", entity_id, _do)
 
 
 def report_subscription_revenue(
-    user_id: UserId,
+    entity_id: EntityId,
     package_name: str,
     revenue_usd_cents: Optional[int] = None,
     localized_revenue: Optional[float] = None,
     currency_code: Optional[str] = None,
 ) -> None:
-    """Reports a subscription billing event of ``user_id``. Provide either ``revenue_usd_cents`` or
+    """Reports a subscription billing event of ``entity_id``. Provide either ``revenue_usd_cents`` or
     both ``localized_revenue`` and ``currency_code`` (ISO 4217)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         args = _revenue(
             package_name,
             "package_name",
@@ -369,26 +336,26 @@ def report_subscription_revenue(
         if args is None:
             return
         if len(args) == 2:
-            d.report_subscription_revenue_usd(uid, *args)
+            d.report_subscription_revenue_usd(entity, *args)
         else:
-            d.report_subscription_revenue_local(uid, *args)
+            d.report_subscription_revenue_local(entity, *args)
 
-    _with_user_dispatcher("report_subscription_revenue", user_id, _do)
+    _with_entity_dispatcher("report_subscription_revenue", entity_id, _do)
 
 
 def report_subscription_items_granted(
-    user_id: UserId, package_name: str, items: Optional[Sequence[Item]] = None
+    entity_id: EntityId, package_name: str, items: Optional[Sequence[Item]] = None
 ) -> None:
-    """Reports virtual items granted to ``user_id`` from an active subscription."""
+    """Reports virtual items granted to ``entity_id`` from an active subscription."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         pkg = _name(package_name, "package_name", "report_subscription_items_granted")
         granted = _items(items, "items", "report_subscription_items_granted")
         if pkg is None or granted is None:
             return
-        d.report_subscription_items_granted(uid, pkg, granted)
+        d.report_subscription_items_granted(entity, pkg, granted)
 
-    _with_user_dispatcher("report_subscription_items_granted", user_id, _do)
+    _with_entity_dispatcher("report_subscription_items_granted", entity_id, _do)
 
 
 # --------------------------------------------------------------------------------------------
@@ -397,35 +364,35 @@ def report_subscription_items_granted(
 
 
 def report_items_exchange(
-    user_id: UserId,
+    entity_id: EntityId,
     exchange_location: str,
     from_items: Optional[Sequence[Item]] = None,
     to_items: Optional[Sequence[Item]] = None,
 ) -> None:
-    """Reports an item exchange by ``user_id``: ``from_items`` are deducted, ``to_items`` added."""
+    """Reports an item exchange by ``entity_id``: ``from_items`` are deducted, ``to_items`` added."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         where = _name(exchange_location, "exchange_location", "report_items_exchange")
         src = _items(from_items, "from_items", "report_items_exchange")
         dst = _items(to_items, "to_items", "report_items_exchange")
         if where is None or src is None or dst is None:
             return
-        d.report_item_exchange(uid, where, src, dst)
+        d.report_item_exchange(entity, where, src, dst)
 
-    _with_user_dispatcher("report_items_exchange", user_id, _do)
+    _with_entity_dispatcher("report_items_exchange", entity_id, _do)
 
 
-def report_items_reset(user_id: UserId, location: str, items: Optional[Sequence[Item]] = None) -> None:
-    """Resets/initializes ``user_id``'s item balances at a location."""
+def report_items_reset(entity_id: EntityId, location: str, items: Optional[Sequence[Item]] = None) -> None:
+    """Resets/initializes ``entity_id``'s item balances at a location."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         where = _name(location, "location", "report_items_reset")
         balances = _items(items, "items", "report_items_reset")
         if where is None or balances is None:
             return
-        d.report_items_reset(uid, where, balances)
+        d.report_items_reset(entity, where, balances)
 
-    _with_user_dispatcher("report_items_reset", user_id, _do)
+    _with_entity_dispatcher("report_items_reset", entity_id, _do)
 
 
 # --------------------------------------------------------------------------------------------
@@ -433,61 +400,61 @@ def report_items_reset(user_id: UserId, location: str, items: Optional[Sequence[
 # --------------------------------------------------------------------------------------------
 
 
-def report_install_campaign(user_id: UserId, campaign_name: str) -> None:
-    """Reports the marketing campaign that acquired ``user_id``."""
+def report_install_campaign(entity_id: EntityId, campaign_name: str) -> None:
+    """Reports the marketing campaign that acquired ``entity_id``."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         checked = _name(campaign_name, "campaign_name", "report_install_campaign")
         if checked is not None:
-            d.report_install_campaign(uid, checked)
+            d.report_install_campaign(entity, checked)
 
-    _with_user_dispatcher("report_install_campaign", user_id, _do)
+    _with_entity_dispatcher("report_install_campaign", entity_id, _do)
 
 
-def report_game_language(user_id: UserId, language: str) -> None:
-    """Reports the in-app language ``user_id`` uses."""
+def report_game_language(entity_id: EntityId, language: str) -> None:
+    """Reports the in-app language ``entity_id`` uses."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         checked = _name(language, "language", "report_game_language")
         if checked is not None:
-            d.report_game_language(uid, checked)
+            d.report_game_language(entity, checked)
 
-    _with_user_dispatcher("report_game_language", user_id, _do)
+    _with_entity_dispatcher("report_game_language", entity_id, _do)
 
 
-def report_onboarding_milestone(user_id: UserId, milestone_name: str) -> None:
-    """Reports an onboarding milestone reached by ``user_id``, sent exactly as given (no occurrence
+def report_onboarding_milestone(entity_id: EntityId, milestone_name: str) -> None:
+    """Reports an onboarding milestone reached by ``entity_id``, sent exactly as given (no occurrence
     counter is appended to repeats)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         checked = _name(milestone_name, "milestone_name", "report_onboarding_milestone")
         if checked is not None:
-            d.report_onboarding_milestone(uid, checked)
+            d.report_onboarding_milestone(entity, checked)
 
-    _with_user_dispatcher("report_onboarding_milestone", user_id, _do)
+    _with_entity_dispatcher("report_onboarding_milestone", entity_id, _do)
 
 
-def report_ab_test_group_assignment(user_id: UserId, test_name: str, group: str) -> None:
-    """Assigns ``user_id`` to an A/B test group (a single character with code point 0..255)."""
+def report_ab_test_group_assignment(entity_id: EntityId, test_name: str, group: str) -> None:
+    """Assigns ``entity_id`` to an A/B test group (a single character with code point 0..255)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         test = _name(test_name, "test_name", "report_ab_test_group_assignment")
         if test is None or not _ab_group(group, "report_ab_test_group_assignment"):
             return
-        d.assign_to_ab_test_group(uid, test, group)
+        d.assign_to_ab_test_group(entity, test, group)
 
-    _with_user_dispatcher("report_ab_test_group_assignment", user_id, _do)
+    _with_entity_dispatcher("report_ab_test_group_assignment", entity_id, _do)
 
 
-def log_error(user_id: UserId, message: str) -> None:
-    """Logs a technical error in the context of ``user_id`` (truncated, never dropped, when long)."""
+def log_error(entity_id: EntityId, message: str) -> None:
+    """Logs a technical error in the context of ``entity_id`` (truncated, never dropped, when long)."""
 
-    def _do(d: KServerDispatcher, uid: KGuid) -> None:
+    def _do(d: KServerDispatcher, entity: KGuid) -> None:
         checked = _name(message, "message", "log_error", max_len=MAX_ERROR_LENGTH)
         if checked is not None:
-            d.log_error(uid, checked)
+            d.log_error(entity, checked)
 
-    _with_user_dispatcher("log_error", user_id, _do)
+    _with_entity_dispatcher("log_error", entity_id, _do)
 
 
 class KeewanoServerSDK:

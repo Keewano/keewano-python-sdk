@@ -34,7 +34,7 @@ class KNetworkTest(unittest.TestCase):
             self.assertEqual(hdrs["k-sdk"], "Python/1.0.0")
             self.assertEqual(hdrs["k-token"], "app-secret")
             self.assertEqual(hdrs["k-installid"], str(b.install_id))
-            self.assertEqual(hdrs["k-uid"], str(b.user_id))
+            self.assertEqual(hdrs["k-uid"], str(b.entity_id))
             self.assertEqual(hdrs["k-ds"], str(b.data_session_id))
             self.assertEqual(hdrs["k-batch"], "4")
             self.assertEqual(hdrs["k-batchstarttime"], "111")
@@ -65,6 +65,30 @@ class KNetworkTest(unittest.TestCase):
         net = KNetwork("http://127.0.0.1:1/base", "s", None, "1.0.0")  # nothing listening
         self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.UNREACHABLE)
 
+    def test_send_batch_429_and_503_are_throttled_with_the_retry_after_wait(self):
+        with MockIngress() as srv:
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            for status in (429, 503):
+                srv.set_batch_status(status, retry_after="5")
+                self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.THROTTLED)
+                self.assertTrue(5_000 <= net.throttle_wait_ms <= 6_000, net.throttle_wait_ms)
+
+    def test_send_batch_throttled_without_retry_after_leaves_the_wait_to_the_caller(self):
+        with MockIngress() as srv:
+            srv.set_batch_status(429)
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.THROTTLED)
+            self.assertIsNone(net.throttle_wait_ms)
+
+    def test_throttle_wait_is_cleared_by_the_next_send(self):
+        with MockIngress() as srv:
+            srv.set_batch_status(429, retry_after="5")
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            net.send_batch(_batch_with_payload(), test_user=None)
+            srv.set_batch_status(200)
+            self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.ACCEPTED)
+            self.assertIsNone(net.throttle_wait_ms)
+
     def test_get_custom_event_ids_status_mapping(self):
         with MockIngress() as srv:
             net = KNetwork(srv.endpoint, "s", None, "1.0.0")
@@ -83,6 +107,25 @@ class KNetworkTest(unittest.TestCase):
             r = net.get_custom_event_ids(7)
             self.assertFalse(r.has_mapping)
             self.assertFalse(r.need_to_register)
+            self.assertFalse(r.is_throttled)
+
+    def test_get_custom_event_ids_429_and_503_are_throttled_with_the_retry_after_wait(self):
+        with MockIngress() as srv:
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            for status in (429, 503):
+                srv.set_custom_get_status(status, retry_after="5")
+                r = net.get_custom_event_ids(7)
+                self.assertEqual((r.has_mapping, r.need_to_register, r.is_throttled), (False, False, True))
+                self.assertTrue(5_000 <= net.throttle_wait_ms <= 6_000, net.throttle_wait_ms)
+
+    def test_custom_event_throttle_wait_is_cleared_by_the_next_request(self):
+        with MockIngress() as srv:
+            srv.set_custom_get_status(429, retry_after="5")
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            net.get_custom_event_ids(7)
+            srv.set_custom_get_status(429)
+            self.assertTrue(net.get_custom_event_ids(7).is_throttled)
+            self.assertIsNone(net.throttle_wait_ms)  # no header this time: not the previous wait
 
     def test_get_custom_event_ids_sends_hash_header(self):
         with MockIngress() as srv:
@@ -94,7 +137,9 @@ class KNetworkTest(unittest.TestCase):
         with MockIngress() as srv:
             net = KNetwork(srv.endpoint, "s", None, "1.0.0")
             payload = b"\x1f\x8b already-gzipped bytes"
-            self.assertTrue(net.register_custom_events(version=123, event_count=5, gzip_data=payload))
+            self.assertEqual(
+                net.register_custom_events(version=123, event_count=5, gzip_data=payload), SendResult.ACCEPTED
+            )
             hdrs, body = srv.custom_posts[0]
             self.assertEqual(body, payload)  # sent as-is, not re-compressed
             self.assertEqual(hdrs["k-customeventhash"], "123")
@@ -105,13 +150,30 @@ class KNetworkTest(unittest.TestCase):
         with MockIngress() as srv:
             srv.set_custom_post_status(201)
             net = KNetwork(srv.endpoint, "s", None, "1.0.0")
-            self.assertTrue(net.register_custom_events(1, 1, b"x"))
+            self.assertEqual(net.register_custom_events(1, 1, b"x"), SendResult.ACCEPTED)
 
     def test_register_custom_events_failure_status(self):
         with MockIngress() as srv:
             srv.set_custom_post_status(400)
             net = KNetwork(srv.endpoint, "s", None, "1.0.0")
-            self.assertFalse(net.register_custom_events(1, 1, b"x"))
+            self.assertEqual(net.register_custom_events(1, 1, b"x"), SendResult.REJECTED)
+
+    def test_register_custom_events_429_and_503_are_throttled_with_the_retry_after_wait(self):
+        with MockIngress() as srv:
+            net = KNetwork(srv.endpoint, "s", None, "1.0.0")
+            for status in (429, 503):
+                srv.set_custom_post_status(status, retry_after="5")
+                self.assertEqual(net.register_custom_events(1, 1, b"x"), SendResult.THROTTLED)
+                self.assertTrue(5_000 <= net.throttle_wait_ms <= 6_000, net.throttle_wait_ms)
+
+    def test_register_custom_events_unreachable(self):
+        net = KNetwork("http://127.0.0.1:1/base", "s", None, "1.0.0")  # nothing listening
+        self.assertEqual(net.register_custom_events(1, 1, b"x"), SendResult.UNREACHABLE)
+
+    def test_get_custom_event_ids_unreachable_has_no_mapping_and_no_registration(self):
+        net = KNetwork("http://127.0.0.1:1/base", "s", None, "1.0.0")  # nothing listening
+        lookup = net.get_custom_event_ids(1)
+        self.assertEqual((lookup.has_mapping, lookup.need_to_register), (False, False))
 
 
 class ConnectionReuseTest(unittest.TestCase):
@@ -121,7 +183,7 @@ class ConnectionReuseTest(unittest.TestCase):
             for _ in range(5):
                 self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.ACCEPTED)
             self.assertTrue(net.get_custom_event_ids(1).has_mapping)
-            self.assertTrue(net.register_custom_events(1, 1, b"x"))
+            self.assertEqual(net.register_custom_events(1, 1, b"x"), SendResult.ACCEPTED)
             self.assertEqual(len(srv.batch_posts), 5)
             self.assertEqual(srv.connections, 1)
             net.close()
@@ -219,6 +281,36 @@ class KNetworkTlsTest(unittest.TestCase):
             net = KNetwork(srv.endpoint, "s", None, "1.0.0")  # default trust store: self-signed is refused
             self.assertEqual(net.send_batch(_batch_with_payload(), test_user=None), SendResult.UNREACHABLE)
             self.assertEqual(srv.batch_posts, [])
+
+
+class ComputeThrottleWaitTest(unittest.TestCase):
+    def _no_jitter(self):
+        return mock.patch.object(network.random, "uniform", return_value=0.0)
+
+    def test_delta_seconds_is_clamped_to_one_through_three_hundred_seconds(self):
+        with self._no_jitter():
+            self.assertEqual(network._compute_throttle_wait_ms("0"), 1_000)
+            self.assertEqual(network._compute_throttle_wait_ms("1"), 1_000)
+            self.assertEqual(network._compute_throttle_wait_ms(" 5 "), 5_000)
+            self.assertEqual(network._compute_throttle_wait_ms("300"), 300_000)
+            self.assertEqual(network._compute_throttle_wait_ms("301"), 300_000)
+            self.assertEqual(network._compute_throttle_wait_ms("0005"), 5_000)
+            self.assertEqual(network._compute_throttle_wait_ms("0300"), 300_000)
+            self.assertEqual(network._compute_throttle_wait_ms("9" * 5000), 300_000)  # past int()'s digit limit
+
+    def test_unusable_header_returns_none(self):
+        for header in (None, "", "-1", "5.0", "+5", "abc", "Wed, 21 Oct 2026 07:28:00 GMT", "٥"):
+            self.assertIsNone(network._compute_throttle_wait_ms(header), header)
+
+    def test_jitter_adds_up_to_twenty_percent(self):
+        with mock.patch.object(network.random, "uniform", return_value=0.2) as uniform:
+            self.assertEqual(network._compute_throttle_wait_ms("5"), 6_000)
+        uniform.assert_called_once_with(0, 0.2)
+
+    def test_jitter_spreads_retries_of_many_clients(self):
+        waits = [network._compute_throttle_wait_ms("10") for _ in range(200)]
+        self.assertTrue(all(10_000 <= wait <= 12_000 for wait in waits))
+        self.assertGreater(len(set(waits)), 100)
 
 
 if __name__ == "__main__":

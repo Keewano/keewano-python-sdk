@@ -38,7 +38,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.get_paths.append(self.path)
-        self._reply(self.server.ce_get_status)
+        self._reply(self.server.ce_get_status, self.server.ce_get_retry_after)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
@@ -46,13 +46,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         hdrs = {k.lower(): v for k, v in self.headers.items()}
         if self.path.endswith("/custom"):
             self.server.custom_posts.append((hdrs, body))
-            self._reply(self.server.custom_post_status)
+            self._reply(self.server.custom_post_status, self.server.custom_post_retry_after)
         else:
             self.server.batch_posts.append((hdrs, body))
-            self._reply(self.server.batch_post_status)
+            self._reply(self.server.batch_post_status, self.server.batch_retry_after)
 
-    def _reply(self, status):
+    def _reply(self, status, retry_after=None):
         self.send_response(status)
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", "0")  # lets an HTTP/1.1 client reuse the connection
         self.end_headers()
         if self.server.drop_after_reply:
@@ -87,8 +89,11 @@ class MockIngress:
         self._httpd.custom_posts = []
         self._httpd.get_paths = []
         self._httpd.batch_post_status = 200
+        self._httpd.batch_retry_after = None
         self._httpd.custom_post_status = 200
+        self._httpd.custom_post_retry_after = None
         self._httpd.ce_get_status = 200
+        self._httpd.ce_get_retry_after = None
         self.port = self._httpd.server_address[1]
         self._scheme = "https" if tls else "http"
         if tls:
@@ -127,14 +132,20 @@ class MockIngress:
         return self._httpd.connections
 
     # --- response controls ---
-    def set_batch_status(self, status):
+    def set_batch_status(self, status, retry_after=None):
+        """Answers batch uploads with ``status``, and a ``Retry-After: <retry_after>`` header when given."""
         self._httpd.batch_post_status = status
+        self._httpd.batch_retry_after = retry_after
 
-    def set_custom_get_status(self, status):
+    def set_custom_get_status(self, status, retry_after=None):
+        """Answers custom-event lookups with ``status``, and a ``Retry-After: <retry_after>`` header when given."""
         self._httpd.ce_get_status = status
+        self._httpd.ce_get_retry_after = retry_after
 
-    def set_custom_post_status(self, status):
+    def set_custom_post_status(self, status, retry_after=None):
+        """Answers custom-event registrations with ``status``, and ``Retry-After: <retry_after>`` when given."""
         self._httpd.custom_post_status = status
+        self._httpd.custom_post_retry_after = retry_after
 
 
 def trusting_context():

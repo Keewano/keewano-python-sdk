@@ -23,7 +23,7 @@ def _make_dispatcher(work_dir, ce_set):
         app_secret="tok",
         initial_consent=UserConsentState.NOT_REQUIRED,
         install_id=guid.new_guid(),
-        initial_user_id=guid.EMPTY,
+        initial_entity_id=guid.EMPTY,
         data_session_id=guid.new_guid(),
         sdk_version="1.0.0",
         custom_event_set=ce_set,

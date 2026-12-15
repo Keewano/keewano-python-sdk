@@ -10,16 +10,20 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
+import warnings
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mockserver import MockIngress, wait_until  # noqa: E402
 
 import keewano_sdk  # noqa: E402
-from keewano_sdk import AdType, KeewanoConfig, KeewanoSDK  # noqa: E402
+from keewano_sdk import AdType, KeewanoConfig, KeewanoSDK, ProjectType  # noqa: E402
 from keewano_sdk import sdk as sdkmod  # noqa: E402
 from keewano_sdk.internal import guid  # noqa: E402
 from keewano_sdk.internal.consent import UserConsentState  # noqa: E402
+from keewano_sdk.internal.dispatcher import KEventDispatcher  # noqa: E402
 from keewano_sdk.internal.events import KEvents  # noqa: E402
 from keewano_sdk.internal.storage import KStorage  # noqa: E402
 
@@ -41,7 +45,9 @@ class FacadeTestBase(unittest.TestCase):
     def _reset_singletons():
         sdkmod._dispatcher = None
         sdkmod._storage = None
-        sdkmod._user_identifiers = None
+        sdkmod._entity_identifiers = None
+        sdkmod._config = None
+        sdkmod._has_warned_set_user_id = False
 
     def _init(self, srv=None, **overrides):
         cfg = dict(
@@ -87,12 +93,22 @@ class InitializationTest(FacadeTestBase):
 
     def test_launch_burst_uploaded_with_app_launch_first(self):
         with MockIngress() as srv:
-            self._init(srv)
+            self._init(srv, project_type=ProjectType.ANALYTICS)
             keewano_sdk.flush()
             self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 1))
             _hdrs, body = srv.batch_posts[0]
             _ts, event_id = struct.unpack_from("<IH", body, 0)
             self.assertEqual(event_id, KEvents.APP_LAUNCH)
+
+    def test_generic_project_uploads_no_launch_burst(self):
+        with MockIngress() as srv:
+            self._init(srv, project_type=ProjectType.GENERIC)
+            keewano_sdk.report_button_click("Play")
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 1))
+            _hdrs, body = srv.batch_posts[0]
+            _ts, event_id = struct.unpack_from("<IH", body, 0)
+            self.assertEqual(event_id, KEvents.BUTTON_CLICK)
 
     def test_exception_hook_installed_when_enabled(self):
         self._init(disable_exception_tracking=False)
@@ -275,28 +291,38 @@ class IdentifierStabilityTest(FacadeTestBase):
             KStorage, "load_or_init_identifiers", side_effect=AssertionError("must not reload identifiers")
         ):
             keewano_sdk.set_user_id(999)
-        self.assertEqual(sdkmod._user_identifiers.user_id, guid.from_uint64(999))
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(999))
 
 
 class IdentityTest(FacadeTestBase):
     def test_set_user_id_numeric_persists(self):
         self._init()
         keewano_sdk.set_user_id(1234567890)
-        stored = sdkmod._storage.load_or_init_identifiers().user_id
+        stored = sdkmod._storage.load_or_init_identifiers().entity_id
+        self.assertEqual(stored, guid.from_uint64(1234567890))
+
+    def test_set_user_id_retries_a_failed_save_with_the_same_id(self):
+        self._init()
+        save = sdkmod._storage.save_identifiers
+        sdkmod._storage.save_identifiers = lambda ids: False  # type: ignore[assignment]
+        keewano_sdk.set_user_id(1234567890)
+        sdkmod._storage.save_identifiers = save  # type: ignore[assignment]
+        keewano_sdk.set_user_id(1234567890)
+        stored = sdkmod._storage.load_or_init_identifiers().entity_id
         self.assertEqual(stored, guid.from_uint64(1234567890))
 
     def test_set_user_id_string_persists(self):
         self._init()
         uid = "12345678-9abc-def0-1122-334455667788"
         keewano_sdk.set_user_id(uid)
-        stored = sdkmod._storage.load_or_init_identifiers().user_id
+        stored = sdkmod._storage.load_or_init_identifiers().entity_id
         self.assertEqual(str(stored), uid)
 
     def test_set_user_id_invalid_string_logs_and_keeps_empty(self):
         self._init()
         with self.assertLogs("keewano_sdk", level="ERROR"):
             keewano_sdk.set_user_id("not-a-guid")
-        self.assertEqual(sdkmod._storage.load_or_init_identifiers().user_id, guid.EMPTY)
+        self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
 
     def test_set_user_id_wrong_type_logs(self):
         self._init()
@@ -308,14 +334,14 @@ class IdentityTest(FacadeTestBase):
         self._init()
         with self.assertLogs("keewano_sdk", level="ERROR"):
             keewano_sdk.set_user_id(True)  # type: ignore[arg-type]
-        self.assertEqual(sdkmod._storage.load_or_init_identifiers().user_id, guid.EMPTY)
+        self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
 
     def test_set_user_id_rejects_non_positive(self):
         self._init()
         for bad in (0, -1):
             with self.assertLogs("keewano_sdk", level="ERROR"):
                 keewano_sdk.set_user_id(bad)
-            self.assertEqual(sdkmod._storage.load_or_init_identifiers().user_id, guid.EMPTY)
+            self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
 
     def test_set_user_id_rejects_value_above_uint64(self):
         # The illegal-uint64 case: a positive int that overflows the 64-bit id must be dropped, not
@@ -324,20 +350,126 @@ class IdentityTest(FacadeTestBase):
         for bad in (0x1_0000_0000_0000_0000, 0x1_0000_0000_0000_0000 + 5, 10**30):
             with self.assertLogs("keewano_sdk", level="ERROR"):
                 keewano_sdk.set_user_id(bad)
-            self.assertEqual(sdkmod._storage.load_or_init_identifiers().user_id, guid.EMPTY)
+            self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
 
     def test_set_user_id_accepts_max_uint64(self):
         # The boundary: 2**64 - 1 is the largest valid value and must be accepted.
         self._init()
         top = 0xFFFFFFFFFFFFFFFF
         keewano_sdk.set_user_id(top)
-        self.assertEqual(sdkmod._storage.load_or_init_identifiers().user_id, guid.from_uint64(top))
+        self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.from_uint64(top))
+
+
+class InitialEntityIdTest(FacadeTestBase):
+    """``KeewanoConfig.entity_id`` on a generic project fixes the saved entity id before the dispatcher starts."""
+
+    def _saved(self):
+        return KStorage(self._dir).load_or_init_identifiers()
+
+    def test_defaults_leave_the_entity_id_empty(self):
+        self._init(project_type=ProjectType.GENERIC, entity_id=None)
+        self.assertIsNotNone(sdkmod._dispatcher)
+        self.assertEqual(self._saved().entity_id, guid.EMPTY)
+
+    def test_generic_entity_id_is_the_entity_id_of_the_first_batch_without_an_assignment_event(self):
+        with MockIngress() as srv:
+            with mock.patch.object(KEventDispatcher, "assign_entity_id", autospec=True) as assign:
+                self._init(srv, entity_id=42)
+                keewano_sdk.report_button_click("Play")
+                keewano_sdk.flush()
+                self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 1))
+            assign.assert_not_called()
+            hdrs, _body = srv.batch_posts[0]
+        self.assertEqual(hdrs["k-uid"], str(guid.from_uint64(42)))
+        self.assertEqual(hdrs["k-installid"], str(self._saved().install_id))
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+
+    def test_entity_id_replaces_a_saved_entity_id_and_keeps_the_install_id(self):
+        self._init()
+        keewano_sdk.set_user_id(7)
+        install = keewano_sdk.get_install_id()
+        keewano_sdk.shutdown()
+        self._reset_singletons()
+        self._init(entity_id=42)
+        self.assertEqual(keewano_sdk.get_install_id(), install)
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(42))
+
+    def test_entity_id_accepts_a_guid_string(self):
+        text = "12345678-9abc-def0-1122-334455667788"
+        self._init(entity_id=text)
+        self.assertEqual(self._saved().entity_id, guid.from_string(text))
+
+    def test_failed_save_keeps_the_entity_id_in_memory(self):
+        with mock.patch("keewano_sdk.internal.storage.atomic_write", side_effect=OSError("disk full")):
+            with self.assertLogs("keewano_sdk", level="WARNING") as logs:
+                self._init(entity_id=42)
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(42))
+        self.assertTrue(any("initialize" in m and "not persisted" in m for m in logs.output))
+
+    def test_game_analytics_project_ignores_the_entity_id(self):
+        for project_type in (ProjectType.GAME_ANALYTICS, ProjectType.ANALYTICS):
+            with self.subTest(project_type=project_type):
+                with self.assertLogs("keewano_sdk", level="ERROR"):
+                    self._init(project_type=project_type, entity_id=42)
+                self.assertEqual(self._saved().entity_id, guid.EMPTY)
+                keewano_sdk.shutdown()
+                self._reset_singletons()
+
+    def test_plain_string_project_type_matches_the_platform_spelling_in_any_case(self):
+        for project_type in ("Generic", "generic", " GENERIC "):
+            with self.subTest(project_type=project_type):
+                self._init(project_type=project_type, entity_id=5)
+                self.assertIsNotNone(sdkmod._dispatcher)
+                self.assertEqual(self._saved().entity_id, guid.from_uint64(5))
+                keewano_sdk.shutdown()
+                self._reset_singletons()
+
+    def test_plain_string_game_analytics_ignores_the_entity_id_and_keeps_the_sdk_alive(self):
+        with self.assertLogs("keewano_sdk", level="ERROR") as logs:
+            self._init(project_type="gameanalytics", entity_id=5)
+        self.assertIsNotNone(sdkmod._dispatcher)
+        self.assertEqual(self._saved().entity_id, guid.EMPTY)
+        self.assertIn("GameAnalytics", logs.output[0])
+        self.assertNotIn("ProjectType.", logs.output[0])
+
+    def test_unknown_project_type_ignores_the_entity_id_and_keeps_the_sdk_alive(self):
+        for project_type in ("bogus", 5):
+            with self.subTest(project_type=project_type):
+                with self.assertLogs("keewano_sdk", level="ERROR") as logs:
+                    self._init(project_type=project_type, entity_id=5)
+                self.assertIsNotNone(sdkmod._dispatcher)
+                self.assertEqual(self._saved().entity_id, guid.EMPTY)
+                self.assertIn("project_type", logs.output[0])
+                self.assertIn(str(project_type), logs.output[0])
+                keewano_sdk.shutdown()
+                self._reset_singletons()
+
+    def test_replacing_a_stored_entity_id_is_logged_at_info(self):
+        self._init()
+        keewano_sdk.set_user_id(7)
+        keewano_sdk.shutdown()
+        self._reset_singletons()
+        with self.assertLogs("keewano_sdk", level="INFO") as logs:
+            self._init(entity_id=42)
+        self.assertTrue(any("initialize" in m and "replaced" in m for m in logs.output))
+
+    def test_invalid_entity_id_is_ignored_and_init_continues(self):
+        for bad in (0, 2**64, True, "not-a-guid", 1.5):
+            with self.subTest(bad=bad):
+                with self.assertLogs("keewano_sdk", level="ERROR"):
+                    self._init(entity_id=bad)
+                self.assertIsNotNone(sdkmod._dispatcher)
+                self.assertEqual(self._saved().entity_id, guid.EMPTY)
+                keewano_sdk.shutdown()
+                self._reset_singletons()
 
 
 class ConsentTest(FacadeTestBase):
     def test_consent_gating_persists_and_flushes_on_grant(self):
         with MockIngress() as srv:
             self._init(srv, require_user_consent=True)
+            keewano_sdk.report_button_click("Play")
             keewano_sdk.flush()
             # Nothing sent while pending.
             self.assertTrue(
@@ -487,6 +619,358 @@ class TestUserNameControlCharsTest(FacadeTestBase):
             self.assertTrue(all("k-tester" not in h for h, _ in srv.batch_posts))
 
 
+class ResetStateTest(FacadeTestBase):
+    def _saved_ids(self):
+        return KStorage(self._dir).load_or_init_identifiers()
+
+    def test_dropped_before_initialize(self):
+        with self.assertLogs("keewano_sdk", level="WARNING") as cm:
+            keewano_sdk.reset_state()
+        self.assertTrue(any("not initialized" in m for m in cm.output))
+        self.assertFalse(os.path.exists(os.path.join(self._dir, "Keewano_Ids")))
+
+    def test_new_install_id_and_empty_entity_id_are_persisted_and_survive_a_restart(self):
+        self._init()
+        old = keewano_sdk.get_install_id()
+        keewano_sdk.set_user_id(42)
+        keewano_sdk.reset_state()
+
+        new = keewano_sdk.get_install_id()
+        self.assertNotEqual(new, old)
+        saved = self._saved_ids()
+        self.assertEqual((str(saved.install_id), saved.entity_id), (new, guid.EMPTY))
+
+        keewano_sdk.shutdown()
+        self._init()
+        self.assertEqual(keewano_sdk.get_install_id(), new)
+
+    def test_set_user_id_after_a_reset_is_saved_with_the_new_install_id(self):
+        self._init()
+        keewano_sdk.reset_state()
+        keewano_sdk.set_user_id(5)
+        saved = self._saved_ids()
+        self.assertEqual((str(saved.install_id), saved.entity_id), (keewano_sdk.get_install_id(), guid.from_uint64(5)))
+
+    def test_events_reported_during_a_reset_are_dropped(self):
+        reset_identity = sdkmod._reset_identity
+
+        def _report_mid_reset(*args):
+            self.assertIsNone(sdkmod._dispatcher)  # unpublished while the reset runs
+            keewano_sdk.report_button_click("mid-reset")
+            return reset_identity(*args)
+
+        with MockIngress() as srv:
+            self._init(srv)
+            keewano_sdk.report_button_click("before")
+            with mock.patch.object(sdkmod, "_reset_identity", side_effect=_report_mid_reset):
+                with self.assertLogs("keewano_sdk", level="WARNING"):
+                    keewano_sdk.reset_state()
+            keewano_sdk.report_button_click("after")
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 2))
+        self.assertFalse(any(b"mid-reset" in body for _, body in srv.batch_posts))
+
+    def test_launch_events_are_reported_again_under_the_new_identity(self):
+        with MockIngress() as srv:
+            self._init(srv, project_type=ProjectType.ANALYTICS)
+            old = keewano_sdk.get_install_id()
+            keewano_sdk.reset_state()
+            new = keewano_sdk.get_install_id()
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 2))
+
+        (old_hdrs, old_body), (new_hdrs, new_body) = srv.batch_posts[:2]
+        self.assertEqual((old_hdrs["k-installid"], new_hdrs["k-installid"]), (old, new))
+        self.assertNotEqual(old_hdrs["k-ds"], new_hdrs["k-ds"])
+        self.assertEqual(new_hdrs["k-uid"], str(guid.EMPTY))
+        for body in (old_body, new_body):
+            _ts, event_id = struct.unpack_from("<IH", body, 0)
+            self.assertEqual(event_id, KEvents.APP_LAUNCH)
+
+    def test_consent_is_kept(self):
+        self._init(require_user_consent=True)
+        keewano_sdk.set_user_consent(True)
+        keewano_sdk.reset_state()
+
+        self.assertEqual(sdkmod._dispatcher._user_consent_state, UserConsentState.GRANTED)
+        self.assertEqual(KStorage(self._dir).load_user_consent_state(), UserConsentState.GRANTED)
+
+    def test_pre_sdk_registration_can_be_reported_again_for_the_new_identity(self):
+        # The marker allows one report per install; after a reset the next (veteran) user is a new one.
+        self._init()
+        d = sdkmod._dispatcher
+        reported = []
+        original = d.report_pre_sdk_registration_date
+        d.report_pre_sdk_registration_date = lambda s: (reported.append(s), original(s))  # type: ignore[assignment]
+        past = datetime.now(timezone.utc) - timedelta(days=30)
+
+        keewano_sdk.report_user_registered_before_sdk_integration(past)
+        keewano_sdk.reset_state()
+        self.assertFalse(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+        keewano_sdk.report_user_registered_before_sdk_integration(past)
+
+        self.assertEqual(len(reported), 2)
+        self.assertTrue(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+
+    def test_failed_identifier_write_leaves_the_identity_unchanged(self):
+        self._init()
+        keewano_sdk.report_user_registered_before_sdk_integration(datetime.now(timezone.utc) - timedelta(days=30))
+        old = keewano_sdk.get_install_id()
+        sdkmod._storage.save_identifiers = lambda ids: False  # type: ignore[assignment]
+        with self.assertLogs("keewano_sdk", level="ERROR"):
+            keewano_sdk.reset_state()
+        self.assertEqual(keewano_sdk.get_install_id(), old)
+        self.assertEqual(str(sdkmod._dispatcher._install_id), old)
+        self.assertTrue(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+
+    def test_pre_sdk_report_during_a_reset_is_dropped_and_stays_armed_for_the_new_identity(self):
+        self._init()
+        reset_identity = sdkmod._reset_identity
+        past = datetime.now(timezone.utc) - timedelta(days=30)
+
+        def _report_mid_reset(*args):
+            keewano_sdk.report_user_registered_before_sdk_integration(past)
+            return reset_identity(*args)
+
+        with mock.patch.object(sdkmod, "_reset_identity", side_effect=_report_mid_reset):
+            with self.assertLogs("keewano_sdk", level="WARNING"):
+                keewano_sdk.reset_state()
+        self.assertFalse(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+        keewano_sdk.report_user_registered_before_sdk_integration(past)  # the new identity can still send it
+        self.assertTrue(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+
+
+class SetEntityIdTest(FacadeTestBase):
+    """``set_entity_id`` names the entity once; a second call keeps the first and still emits the assignment event."""
+
+    def _saved(self):
+        return KStorage(self._dir).load_or_init_identifiers()
+
+    def _spy(self):
+        return mock.patch.object(
+            KEventDispatcher, "assign_entity_id", autospec=True, side_effect=KEventDispatcher.assign_entity_id
+        )
+
+    def test_dropped_before_initialize(self):
+        with self.assertLogs("keewano_sdk", level="WARNING") as cm:
+            keewano_sdk.set_entity_id(42)
+        self.assertTrue(any("not initialized" in m for m in cm.output))
+        self.assertFalse(os.path.exists(os.path.join(self._dir, "Keewano_Ids")))
+
+    def test_failed_save_logs_that_the_entity_is_not_persisted(self):
+        self._init()
+        with mock.patch("keewano_sdk.internal.storage.atomic_write", side_effect=OSError("disk full")):
+            with self.assertLogs("keewano_sdk", level="WARNING") as logs:
+                keewano_sdk.set_entity_id(42)
+        self.assertTrue(any("set_entity_id" in m and "not persisted" in m for m in logs.output))
+
+    def test_first_entity_is_persisted_uploaded_and_assigned_with_one_event(self):
+        with MockIngress() as srv:
+            self._init(srv)
+            with self._spy() as assign:
+                keewano_sdk.set_entity_id(42)
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 1))
+        self.assertEqual(assign.call_count, 1)
+        self.assertEqual(assign.call_args[0][1], guid.from_uint64(42))
+        self.assertEqual(srv.batch_posts[-1][0]["k-uid"], str(guid.from_uint64(42)))
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+
+    def test_a_second_entity_is_kept_out_with_a_warning_naming_reset_entity_and_the_event_still_fires(self):
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        with self._spy() as assign:
+            with self.assertLogs("keewano_sdk", level="WARNING") as cm:
+                keewano_sdk.set_entity_id(99)
+        self.assertTrue(any("reset_entity" in m for m in cm.output))
+        self.assertEqual(assign.call_args[0][1], guid.from_uint64(42))
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(42))
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+
+    def test_the_same_entity_again_changes_nothing_and_emits_the_event(self):
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        with self._spy() as assign:
+            keewano_sdk.set_entity_id(42)
+        self.assertEqual(assign.call_count, 1)
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+
+    def test_an_entity_named_at_initialization_is_kept_when_set_entity_id_names_another(self):
+        self._init(entity_id=7)
+        with self.assertLogs("keewano_sdk", level="WARNING"):
+            keewano_sdk.set_entity_id(8)
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(7))
+
+    def test_invalid_ids_are_logged_and_emit_nothing(self):
+        self._init()
+        for bad in (0, -1, 2**64, True, "not-a-guid", 1.5, None, str(guid.EMPTY)):
+            with self.subTest(bad=bad):
+                with self._spy() as assign:
+                    with self.assertLogs("keewano_sdk", level="ERROR"):
+                        keewano_sdk.set_entity_id(bad)  # type: ignore[arg-type]
+                assign.assert_not_called()
+                self.assertEqual(self._saved().entity_id, guid.EMPTY)
+
+    def test_accepts_a_guid_string_and_a_uuid(self):
+        text = "12345678-9abc-def0-1122-334455667788"
+        self._init()
+        keewano_sdk.set_entity_id(uuid.UUID(text))
+        self.assertEqual(self._saved().entity_id, guid.from_string(text))
+
+    def test_survives_a_restart(self):
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        keewano_sdk.shutdown()
+        self._reset_singletons()
+        self._init()
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(42))
+
+    def test_works_on_every_project_type(self):
+        for project_type in ProjectType:
+            with self.subTest(project_type=project_type):
+                self._init(project_type=project_type)
+                keewano_sdk.set_entity_id(42)
+                self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+                keewano_sdk.shutdown()
+                self._reset_singletons()
+                os.remove(os.path.join(self._dir, "Keewano_Ids"))
+
+    def test_namespace_attribute_is_the_module_function(self):
+        self.assertIs(KeewanoSDK.set_entity_id, keewano_sdk.set_entity_id)
+        self.assertIs(KeewanoSDK.reset_entity, keewano_sdk.reset_entity)
+
+
+class ResetEntityTest(FacadeTestBase):
+    """``reset_entity`` runs the ``reset_state`` flow and assigns the new entity in the same step."""
+
+    def _saved(self):
+        return KStorage(self._dir).load_or_init_identifiers()
+
+    def test_dropped_before_initialize(self):
+        with self.assertLogs("keewano_sdk", level="WARNING") as cm:
+            keewano_sdk.reset_entity(42)
+        self.assertTrue(any("not initialized" in m for m in cm.output))
+        self.assertFalse(os.path.exists(os.path.join(self._dir, "Keewano_Ids")))
+
+    def test_next_batch_has_the_new_install_id_and_the_entity_and_the_old_batch_keeps_its_ids(self):
+        with MockIngress() as srv:
+            self._init(srv)
+            keewano_sdk.set_entity_id(42)
+            old = keewano_sdk.get_install_id()
+            keewano_sdk.reset_entity(99)
+            new = keewano_sdk.get_install_id()
+            keewano_sdk.report_button_click("Play")
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 2))
+        (old_hdrs, _), (new_hdrs, _) = srv.batch_posts[:2]
+        self.assertNotEqual(new, old)
+        self.assertEqual((old_hdrs["k-installid"], old_hdrs["k-uid"]), (old, str(guid.from_uint64(42))))
+        self.assertEqual((new_hdrs["k-installid"], new_hdrs["k-uid"]), (new, str(guid.from_uint64(99))))
+        self.assertNotEqual(old_hdrs["k-ds"], new_hdrs["k-ds"])
+        saved = self._saved()
+        self.assertEqual((str(saved.install_id), saved.entity_id), (new, guid.from_uint64(99)))
+
+    def test_launch_events_are_reported_again_and_no_assignment_event_is_written(self):
+        with MockIngress() as srv:
+            self._init(srv, project_type=ProjectType.ANALYTICS)
+            with mock.patch.object(KEventDispatcher, "assign_entity_id", autospec=True) as assign:
+                keewano_sdk.reset_entity(99)
+            keewano_sdk.flush()
+            self.assertTrue(wait_until(lambda: len(srv.batch_posts) >= 2))
+        assign.assert_not_called()
+        _ts, event_id = struct.unpack_from("<IH", srv.batch_posts[1][1], 0)
+        self.assertEqual(event_id, KEvents.APP_LAUNCH)
+
+    def test_pre_sdk_marker_is_rearmed(self):
+        self._init()
+        keewano_sdk.report_user_registered_before_sdk_integration(datetime.now(timezone.utc) - timedelta(days=30))
+        keewano_sdk.reset_entity(99)
+        self.assertFalse(KStorage(self._dir).has_pre_sdk_registration_been_reported())
+
+    def test_invalid_id_changes_nothing(self):
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        old = keewano_sdk.get_install_id()
+        for bad in (0, 2**64, True, "not-a-guid", 1.5, None):
+            with self.subTest(bad=bad):
+                with self.assertLogs("keewano_sdk", level="ERROR"):
+                    keewano_sdk.reset_entity(bad)  # type: ignore[arg-type]
+                self.assertEqual(keewano_sdk.get_install_id(), old)
+                self.assertEqual(self._saved().entity_id, guid.from_uint64(42))
+                self.assertIsNotNone(sdkmod._dispatcher)
+
+    def test_a_failed_identifier_write_leaves_the_identity_unchanged(self):
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        old = keewano_sdk.get_install_id()
+        sdkmod._storage.save_identifiers = lambda ids: False  # type: ignore[assignment]
+        with self.assertLogs("keewano_sdk", level="ERROR"):
+            keewano_sdk.reset_entity(99)
+        self.assertEqual(keewano_sdk.get_install_id(), old)
+        self.assertEqual(sdkmod._entity_identifiers.entity_id, guid.from_uint64(42))
+
+    def test_reset_state_still_leaves_the_entity_id_empty(self):
+        self._init()
+        keewano_sdk.reset_entity(99)
+        keewano_sdk.reset_state()
+        self.assertEqual(self._saved().entity_id, guid.EMPTY)
+        self.assertEqual(sdkmod._dispatcher._entity_id, guid.EMPTY)
+
+    def test_set_entity_id_after_a_reset_entity_keeps_the_new_entity(self):
+        self._init()
+        keewano_sdk.reset_entity(99)
+        with self.assertLogs("keewano_sdk", level="WARNING"):
+            keewano_sdk.set_entity_id(5)
+        self.assertEqual(self._saved().entity_id, guid.from_uint64(99))
+
+    def test_set_entity_id_racing_a_reset_entity_is_dropped(self):
+        reset_identity = sdkmod._reset_identity
+
+        def _set_mid_reset(*args):
+            self.assertIsNone(sdkmod._dispatcher)  # unpublished while the reset runs
+            worker = threading.Thread(target=keewano_sdk.set_entity_id, args=(5,))
+            worker.start()
+            worker.join()  # dropped as unpublished, never writing into the half-reset identity
+            return reset_identity(*args)
+
+        self._init()
+        keewano_sdk.set_entity_id(42)
+        with mock.patch.object(sdkmod, "_reset_identity", side_effect=_set_mid_reset):
+            with self.assertLogs("keewano_sdk", level="WARNING"):
+                keewano_sdk.reset_entity(99)
+        saved = self._saved()
+        self.assertEqual(saved.entity_id, guid.from_uint64(99))
+        self.assertEqual(str(saved.install_id), keewano_sdk.get_install_id())
+
+
+class SetUserIdDeprecationTest(FacadeTestBase):
+    def test_warns_once_per_process(self):
+        self._init()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            keewano_sdk.set_user_id(1)
+            keewano_sdk.set_user_id(2)
+        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        self.assertEqual(len(deprecations), 1)
+        self.assertIn("set_entity_id", str(deprecations[0].message))
+        self.assertEqual(deprecations[0].filename, __file__)
+
+    def test_never_raises_when_warnings_are_errors(self):
+        self._init()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            keewano_sdk.set_user_id(1)
+        self.assertEqual(KStorage(self._dir).load_or_init_identifiers().entity_id, guid.from_uint64(1))
+
+    def test_logs_a_warning_when_warnings_are_errors(self):
+        self._init()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with self.assertLogs("keewano_sdk", level="WARNING") as logs:
+                keewano_sdk.set_user_id(1)
+        self.assertTrue(any("set_user_id" in m and "deprecat" in m for m in logs.output))
+
+
 class FacadeSurfaceTest(FacadeTestBase):
     def test_namespace_attributes_are_the_module_functions(self):
         self.assertIs(KeewanoSDK.report_button_click, keewano_sdk.report_button_click)
@@ -616,7 +1100,7 @@ class LifecycleAndEnvironmentTest(FacadeTestBase):
                 app_secret="tok",
                 initial_consent=UserConsentState.NOT_REQUIRED,
                 install_id=guid.from_uint64(1),
-                initial_user_id=guid.EMPTY,
+                initial_entity_id=guid.EMPTY,
                 data_session_id=guid.from_uint64(2),
                 sdk_version="1.0.0",
             )
@@ -649,35 +1133,70 @@ class LaunchBurstTest(unittest.TestCase):
         def add_event_int(self, event_type, value):
             self.events.append((event_type, value))
 
-    def _burst(self, **env):
-        """Runs the launch burst with the named environment getters stubbed out."""
+    def _burst(self, project_type=ProjectType.ANALYTICS, **env):
+        """Runs the launch burst on a ``project_type`` project with the named environment getters stubbed out."""
         d = self._StubDispatcher()
         originals = {name: getattr(sdkmod, name) for name in env}
         for name, value in env.items():
             setattr(sdkmod, name, lambda v=value: v)
         try:
-            sdkmod._report_launch_events(d, KeewanoConfig(api_key="k", app_version="1.0.0"))
+            config = KeewanoConfig(api_key="k", app_version="1.0.0", project_type=project_type)
+            sdkmod._report_launch_events(d, config)
         finally:
             for name, orig in originals.items():
                 setattr(sdkmod, name, orig)
         return d.events
 
     def test_environment_values_reported_when_detected(self):
-        events = self._burst(system_language="en", os_description="Linux 6.1")
+        events = self._burst(system_language="en", os_description="Ubuntu 22.04", device_type="Dell Inc. XPS 13")
         self.assertIn((KEvents.SYSTEM_LANG, "en"), events)
-        self.assertIn((KEvents.OS, "Linux 6.1"), events)
+        self.assertIn((KEvents.OS, "Ubuntu 22.04"), events)
+        self.assertIn((KEvents.DEVICE_TYPE, "Dell Inc. XPS 13"), events)
 
     def test_undetectable_environment_values_are_dropped(self):
-        # "" is what both getters document as "could not determine"; an empty dimension value would
+        # "" is what the getters document as "could not determine"; an empty dimension value would
         # upload cleanly and become an unattributable bucket, so the event is omitted instead.
-        ids = [eid for eid, _ in self._burst(system_language="", os_description="")]
+        ids = [eid for eid, _ in self._burst(system_language="", os_description="", device_type="")]
         self.assertNotIn(KEvents.SYSTEM_LANG, ids)
         self.assertNotIn(KEvents.OS, ids)
+        self.assertNotIn(KEvents.DEVICE_TYPE, ids)
         self.assertIn(KEvents.APP_LAUNCH, ids)  # the rest of the burst is unaffected
+
+    def test_generic_project_reports_no_launch_events(self):
+        for project_type in (ProjectType.GENERIC, " generic "):
+            with self.subTest(project_type=project_type):
+                self.assertEqual(self._burst(project_type=project_type), [])
+
+    def test_every_other_project_type_reports_the_burst(self):
+        for project_type in (ProjectType.ANALYTICS, ProjectType.GAME_ANALYTICS, "bogus"):
+            with self.subTest(project_type=project_type):
+                ids = [event_id for event_id, _ in self._burst(project_type=project_type)]
+                self.assertIn(KEvents.APP_LAUNCH, ids)
 
 
 class ValidationHelpersTest(unittest.TestCase):
     """Directly exercises the boundary validators the report_* functions delegate to."""
+
+    def test_entity_id_maps_like_set_user_id(self):
+        text = "12345678-9abc-def0-1122-334455667788"
+        self.assertEqual(sdkmod._entity_id(42, "t", "ignored"), guid.from_uint64(42))
+        self.assertEqual(sdkmod._entity_id(text, "t", "ignored"), guid.from_string(text))
+        self.assertEqual(sdkmod._entity_id(uuid.UUID(text), "t", "ignored"), guid.from_string(text))
+        self.assertEqual(sdkmod._entity_id("  " + text + " ", "t", "ignored"), guid.from_string(text))
+
+    def test_entity_id_accepts_the_uint64_boundaries(self):
+        self.assertEqual(sdkmod._entity_id(1, "t", "ignored"), guid.from_uint64(1))
+        self.assertEqual(sdkmod._entity_id(2**64 - 1, "t", "ignored"), guid.from_uint64(2**64 - 1))
+
+    def test_entity_id_rejects_everything_else_and_names_the_caller(self):
+        bad_values = (0, -1, 2**64, True, None, 1.5, b"x", "not-a-guid", "00000000-0000-0000-0000-000000000000")
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                with self.assertLogs("keewano_sdk", level="ERROR") as logs:
+                    self.assertIsNone(sdkmod._entity_id(bad, "the_caller", "call ignored"))
+                self.assertIn("the_caller", logs.output[0])
+                self.assertIn("call ignored", logs.output[0])
+                self.assertIn("entity_id", logs.output[0])
 
     def test_name_rejects_blank_and_truncates_long(self):
         self.assertIsNone(sdkmod._name("", "p", "c"))

@@ -10,11 +10,81 @@ from __future__ import annotations
 import locale
 import os
 import platform
+import shlex
 import sys
+from typing import Callable, Tuple
 
 #: Environment variables that carry the locale, in the priority order ``locale.getdefaultlocale()``
 #: consulted — so reading them reproduces its result without the deprecated call.
 _LOCALE_ENV_VARS = ("LC_ALL", "LC_CTYPE", "LANG", "LANGUAGE")
+
+#: Where Linux distributions describe themselves, in the lookup order of ``os-release(5)``.
+_OS_RELEASE_PATHS = ("/etc/os-release", "/usr/lib/os-release")
+
+#: The first Windows 10.0 build that is Windows 11; Python before 3.12 reports it as "10".
+_WINDOWS_11_FIRST_BUILD = 22000
+
+#: Firmware defaults that nobody replaced, typical of home-built PCs; compared lowercase.
+_FIRMWARE_PLACEHOLDERS = frozenset(
+    {
+        "to be filled by o.e.m.",
+        "system manufacturer",
+        "system product name",
+        "default string",
+        "not applicable",
+        "not specified",
+        "o.e.m.",
+        "none",
+        "0123456789",
+    }
+)
+
+
+def _read_text(path: str) -> str:
+    """The stripped contents of a small text file, or ``""`` if it can't be read."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip().strip("\x00").strip()
+    except OSError:
+        return ""
+
+
+def _os_release() -> dict:
+    """The fields of the first readable os-release file. ``platform.freedesktop_os_release`` would
+    do this, but only on Python 3.10+."""
+    for path in _OS_RELEASE_PATHS:
+        text = _read_text(path)
+        if not text:
+            continue
+        info = {}
+        for line in text.splitlines():
+            key, sep, value = line.strip().partition("=")
+            if not sep or key.startswith("#"):
+                continue
+            try:
+                words = shlex.split(value)  # values may be quoted and escaped, shell style
+            except ValueError:
+                continue
+            info[key] = words[0] if words else ""
+        return info
+    return {}
+
+
+def _linux_description() -> str:
+    """``NAME VERSION_ID`` from os-release (e.g. ``"Ubuntu 22.04"``), else the kernel release."""
+    info = _os_release()
+    name = info.get("NAME", "")
+    if name:
+        return f"{name} {info.get('VERSION_ID', '')}".strip()
+    return f"Linux {platform.release()}".strip()
+
+
+def _windows_description() -> str:
+    release, version, _, _ = platform.win32_ver()
+    build = version.split(".")[2] if version.count(".") >= 2 else ""
+    if release == "10" and build.isdigit() and int(build) >= _WINDOWS_11_FIRST_BUILD:
+        release = "11"
+    return f"Windows {release}".strip()
 
 
 def platform_name() -> str:
@@ -24,16 +94,90 @@ def platform_name() -> str:
 
 
 def os_description() -> str:
-    """e.g. ``"Linux 6.8.0"``, ``"Windows 10"``, ``"macOS 14.5"`` - best effort."""
-    system = platform_name()
-    release = platform.release()
-    return f"{system} {release}".strip()
+    """The marketed OS name and version, like the Android SDK's ``"Android 14 (API 34)"``: e.g.
+    ``"Windows 11"``, ``"macOS 14.5"``, ``"Ubuntu 22.04"``, or ``""`` if unknown."""
+    system = platform.system()
+    try:
+        if system == "Windows":
+            return _windows_description()
+        if system == "Darwin":
+            return f"macOS {platform.mac_ver()[0]}".strip()
+        if system == "Linux":
+            return _linux_description()
+    except Exception:
+        return ""
+    return f"{system} {platform.release()}".strip()
+
+
+def _is_placeholder(value: str) -> bool:
+    return value.strip().lower() in _FIRMWARE_PLACEHOLDERS
+
+
+def _maker_and_model(
+    read: Callable[[str], str], system_keys: Tuple[str, str], board_keys: Tuple[str, str]
+) -> Tuple[str, str]:
+    """The system manufacturer and model, or the motherboard's when either is a firmware placeholder:
+    a home-built PC leaves the system fields at defaults, but the board maker fills in its own (e.g.
+    ``"ASUSTeK COMPUTER INC. ROG STRIX B550-F GAMING"``)."""
+    maker, model = read(system_keys[0]), read(system_keys[1])
+    if _is_placeholder(maker) or _is_placeholder(model):
+        maker, model = read(board_keys[0]), read(board_keys[1])
+    return maker, model
+
+
+def _windows_bios_value(name: str) -> str:
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+        return str(winreg.QueryValueEx(key, name)[0]).strip()
+
+
+def _linux_dmi_value(name: str) -> str:
+    return _read_text(f"/sys/class/dmi/id/{name}")
+
+
+def _mac_hardware_model() -> str:
+    """The ``hw.model`` sysctl (e.g. ``"MacBookPro18,3"``), which the iOS SDK reads as ``hw.machine``."""
+    import ctypes.util  # also binds ctypes
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"))
+    size = ctypes.c_size_t()
+    if libc.sysctlbyname(b"hw.model", None, ctypes.byref(size), None, 0) != 0 or not size.value:
+        return ""
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctlbyname(b"hw.model", buf, ctypes.byref(size), None, 0) != 0:
+        return ""
+    return buf.value.decode("utf-8", "replace").strip()
 
 
 def device_type() -> str:
-    """Hardware descriptor - the machine architecture (e.g. ``"x86_64"``, ``"arm64"``)."""
-    machine = platform.machine()
-    return machine or "Unknown"
+    """The manufacturer and model, like the Android SDK's ``"Google Pixel 8"`` and the iOS SDK's
+    ``"Apple iPhone15,3"``: e.g. ``"Apple MacBookPro18,3"``, ``"LENOVO 20XW0055US"``, or ``""``."""
+    system = platform.system()
+    # Only Windows and Linux run on home-built PCs with unfilled firmware; a Mac's model comes from
+    # Apple and there is no motherboard field to fall back to.
+    try:
+        if system == "Windows":
+            maker, model = _maker_and_model(
+                _windows_bios_value,
+                ("SystemManufacturer", "SystemProductName"),
+                ("BaseBoardManufacturer", "BaseBoardProduct"),
+            )
+        elif system == "Darwin":
+            maker, model = "Apple", _mac_hardware_model()
+        elif system == "Linux":
+            # DMI on PCs and most servers; ARM boards such as a Raspberry Pi have a device-tree model.
+            maker, model = _maker_and_model(
+                _linux_dmi_value, ("sys_vendor", "product_name"), ("board_vendor", "board_name")
+            )
+            if not model:
+                maker, model = "", _read_text("/proc/device-tree/model")
+        else:
+            return ""
+    except Exception:
+        return ""
+    maker = "" if _is_placeholder(maker) else maker
+    return "" if not model or _is_placeholder(model) else f"{maker} {model}".strip()
 
 
 def system_language() -> str:

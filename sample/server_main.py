@@ -53,6 +53,8 @@ def main() -> None:
         # Custom events: the generated module has a server_ reporter, user first, for every event.
         keewano_custom_events.server_report_save_world(user)
         keewano_custom_events.server_report_solve_hunger(user, random.random() < 0.5)
+        keewano_custom_events.server_report_score_delta(user, -5)
+        keewano_custom_events.server_report_difficulty_multiplier(user, 1.25)
 
     # Each user's events were aggregated into one batch. shutdown() (also run automatically at exit)
     # seals them all and uploads before returning.

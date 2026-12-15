@@ -26,9 +26,9 @@ class CutPoint:
 
 
 class KBatch:
-    def __init__(self, install_id: KGuid, user_id: KGuid, data_session_id: KGuid) -> None:
+    def __init__(self, install_id: KGuid, entity_id: KGuid, data_session_id: KGuid) -> None:
         self.install_id = install_id
-        self.user_id = user_id
+        self.entity_id = entity_id
         self.data_session_id = data_session_id
 
         self.data = KBuffer()

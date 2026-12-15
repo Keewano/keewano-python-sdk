@@ -12,7 +12,7 @@ readme = "README.md"
 requires-python = ">=3.8"
 license = { file = "LICENSE.md" }
 authors = [{ name = "Keewano" }]
-keywords = ["analytics", "keewano", "sdk", "telemetry", "game-analytics"]
+keywords = ["analytics", "keewano", "sdk", "telemetry", "iot", "product-analytics"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -26,7 +26,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://www.keewano.com"
 Source = "https://github.com/Keewano/keewano-python-sdk"
-Documentation = "https://github.com/Keewano/keewano-python-sdk#readme"
+Documentation = "https://docs.keewano.com/sdks/python-sdk"
 Issues = "https://github.com/Keewano/keewano-python-sdk/issues"
 
 [tool.setuptools.packages.find]

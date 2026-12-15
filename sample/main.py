@@ -11,8 +11,8 @@ Configuration is read from environment variables so you can exercise the SDK wit
     KEEWANO_REQUIRE_USER_CONSENT       "1"/"true" to buffer until consent is granted (GDPR/CCPA)
     KEEWANO_DISABLE_EXCEPTION_TRACKING "1"/"true" to not auto-report uncaught exceptions
     KEEWANO_PROXY_AUTH_BEARER          bearer token for an authenticating proxy in front of ingress
-    KEEWANO_SET_USER_ID                user ID to assign during the run, e.g. 2234567890. Unset
-                                       means set_user_id is never called.
+    KEEWANO_SET_ENTITY_ID              entity ID to assign during the run, e.g. 2234567890. Unset
+                                       means set_entity_id is never called.
 
 Data is tagged with :func:`keewano_sdk.mark_as_test_user` so it is excluded from production analytics.
 """
@@ -64,11 +64,11 @@ def main() -> None:
 
     print("Install id:", keewano_sdk.get_install_id())
 
-    # Identity - assign once per installation.
-    user_id_to_use = os.environ.get("KEEWANO_SET_USER_ID", None)
-    if user_id_to_use is not None:
-        user_id_int: int = int(user_id_to_use)
-        keewano_sdk.set_user_id(user_id_int)
+    # Identity - name the entity once per installation.
+    entity_id_to_use = os.environ.get("KEEWANO_SET_ENTITY_ID", None)
+    if entity_id_to_use is not None:
+        entity_id_int: int = int(entity_id_to_use)
+        keewano_sdk.set_entity_id(entity_id_int)
 
     # Monetization (report ONLY after your server validates the receipt).
     keewano_sdk.report_in_app_purchase("gems_100", price_usd_cents=499)
@@ -93,6 +93,8 @@ def main() -> None:
     # Custom events.
     keewano_custom_events.report_save_world()
     keewano_custom_events.report_solve_hunger(False)
+    keewano_custom_events.report_score_delta(-5)
+    keewano_custom_events.report_difficulty_multiplier(1.25)
 
     # Request an upload, then give the background sender a moment to ship the buffered events
     # before we stop it. Uploads are asynchronous, so without this wait shutdown() could stop the

@@ -1,7 +1,7 @@
 """Event encoders: the byte layout of every event the SDK emits, as pure functions over a buffer.
 
 Shared by the client dispatcher (one install, one collecting batch) and the server dispatcher (one
-collecting batch per end user), so both write byte-identical events — the wire format is a cross-SDK
+collecting batch per entity), so both write byte-identical events — the wire format is a cross-SDK
 contract (see ``docs-internal/data-format.md``) and must not be implemented twice.
 
 Every encoder has the shape ``encoder(buf, ts, *payload)``: ``buf`` is the batch's :class:`KBuffer`,

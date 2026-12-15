@@ -54,7 +54,7 @@ class VersionOnTheWireTest(unittest.TestCase):
     def tearDown(self):
         keewano_sdk.shutdown()
         server_sdk.shutdown(0)
-        sdkmod._dispatcher = sdkmod._storage = sdkmod._user_identifiers = None
+        sdkmod._dispatcher = sdkmod._storage = sdkmod._entity_identifiers = None
 
     def test_client_sends_the_package_version(self):
         keewano_sdk.initialize(

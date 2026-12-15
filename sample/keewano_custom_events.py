@@ -5,13 +5,15 @@
 # Events, in declaration order (id = 2500 + position):
 #   2500  SaveWorld  (None)
 #   2501  SolveHunger  (Bool)
+#   2502  ScoreDelta  (Int)
+#   2503  DifficultyMultiplier  (Float)
 
-from keewano_sdk import CustomEventSet, KeewanoCodegen, KeewanoServerCodegen, UserId
+from keewano_sdk import CustomEventSet, KeewanoCodegen, KeewanoServerCodegen, EntityId
 
 CUSTOM_EVENT_SET = CustomEventSet.from_gzip_base64(
-    version=2814510538,
-    event_count=2,
-    gzip_base64="H4sIAAAAAAAA/zvCyRmcWJYanl+Uk8LAcJSTOzg/pyzVozQvPbWImQEAH2856R4AAAA=",
+    version=42089143,
+    event_count=4,
+    gzip_base64="H4sIAAAAAAAA/zvCyRmcWJYanl+Uk8LAcJSTOzg/pyzVozQvPbWImeEYJ1dwcn5RqktqTkkiO8NxThGXzLS0zOTSnJJKXyCRWZCTmVrEwQAA5FLAw0YAAAA=",
 )
 
 
@@ -23,9 +25,25 @@ def report_solve_hunger(value: bool) -> None:
     KeewanoCodegen.report_custom_event_bool(2501, value)
 
 
-def server_report_save_world(user_id: UserId) -> None:
-    KeewanoServerCodegen.report_custom_event(user_id, 2500)
+def report_score_delta(value: int) -> None:
+    KeewanoCodegen.report_custom_event_int(2502, value)
 
 
-def server_report_solve_hunger(user_id: UserId, value: bool) -> None:
-    KeewanoServerCodegen.report_custom_event_bool(user_id, 2501, value)
+def report_difficulty_multiplier(value: float) -> None:
+    KeewanoCodegen.report_custom_event_float(2503, value)
+
+
+def server_report_save_world(entity_id: EntityId) -> None:
+    KeewanoServerCodegen.report_custom_event(entity_id, 2500)
+
+
+def server_report_solve_hunger(entity_id: EntityId, value: bool) -> None:
+    KeewanoServerCodegen.report_custom_event_bool(entity_id, 2501, value)
+
+
+def server_report_score_delta(entity_id: EntityId, value: int) -> None:
+    KeewanoServerCodegen.report_custom_event_int(entity_id, 2502, value)
+
+
+def server_report_difficulty_multiplier(entity_id: EntityId, value: float) -> None:
+    KeewanoServerCodegen.report_custom_event_float(entity_id, 2503, value)
