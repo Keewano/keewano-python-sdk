@@ -38,6 +38,15 @@ class KGuidTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guid.from_string("zzzzzzzz-9abc-def0-1122-334455667788")  # non-hex
 
+    def test_from_string_rejects_embedded_whitespace(self):
+        # bytes.fromhex skips ASCII whitespace, so a 32-char string holding it must not decode short.
+        for ws in (" ", "\t", "\n", "\r"):
+            with self.subTest(ws=repr(ws)):
+                with self.assertRaises(ValueError):
+                    guid.from_string("00" + ws * 28 + "00")
+                with self.assertRaises(ValueError):
+                    guid.from_string("12345678-9abc-def0-1122-3344556677" + ws * 2)
+
     def test_from_bytes_requires_16(self):
         with self.assertRaises(ValueError):
             KGuid(b"\x00" * 15)

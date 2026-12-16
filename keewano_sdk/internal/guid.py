@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import os
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
 
 class KGuid:
     """A .NET-compatible GUID stored as its 16 wire bytes."""
@@ -82,7 +84,8 @@ def from_string(value: str) -> KGuid:
     exact string via ``str()``. Inverse of .NET ``Guid.ToString("D")``: the first three groups
     are little-endian, the last two verbatim."""
     hex_str = value.replace("-", "")
-    if len(hex_str) != 32:
+    # bytes.fromhex skips ASCII whitespace, so check every character is a hex digit first.
+    if len(hex_str) != 32 or any(c not in _HEX_DIGITS for c in hex_str):
         raise ValueError(f"Invalid GUID string: {value}")
     raw = bytes.fromhex(hex_str)  # display order: a(4) b(2) c(2) d e f g h i j k
     wire = (

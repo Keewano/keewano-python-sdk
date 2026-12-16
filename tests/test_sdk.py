@@ -324,6 +324,12 @@ class IdentityTest(FacadeTestBase):
             keewano_sdk.set_user_id("not-a-guid")
         self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
 
+    def test_set_user_id_whitespace_padded_hex_logs_and_keeps_empty(self):
+        self._init()
+        with self.assertLogs("keewano_sdk", level="ERROR"):
+            keewano_sdk.set_user_id("00" + " " * 28 + "00")
+        self.assertEqual(sdkmod._storage.load_or_init_identifiers().entity_id, guid.EMPTY)
+
     def test_set_user_id_wrong_type_logs(self):
         self._init()
         with self.assertLogs("keewano_sdk", level="ERROR"):
